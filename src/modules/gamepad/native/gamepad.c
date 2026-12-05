@@ -405,11 +405,12 @@ static void gamepad_poll_pad(GamepadDevice *d) {
 
     if (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1) {
         /*
-         * On a console padman also reports an empty port as FINDCTP1, and its
-         * mode id stays 0 (PCSX2 reports it disconnected). Every controller
-         * answers with a non-zero mode id, so only that makes a new device.
+         * On a console padman reports an empty port as FINDCTP1, with the
+         * digital mode id 4 (PCSX2 reports it disconnected). A controller
+         * passes through FINDCTP1 to STABLE, so only STABLE makes a new
+         * device; one already connected keeps FINDCTP1 as connected.
          */
-        if (!d->connected && padInfoMode(d->port, d->slot, PAD_MODECURID, 0) == 0)
+        if (!d->connected && state != PAD_STATE_STABLE)
             return;
         /*
          * Configuration starts on the next update, once the pad is bound to a
