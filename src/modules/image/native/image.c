@@ -534,6 +534,18 @@ void athena_image_draw_triangles_ex(AthenaImage *image, prim_tex_gouraud_triangl
 	draw_tex_triangle_gouraud_list_ex(image->surface, 0.0f, 0.0f, list, count, function);
 }
 
+bool athena_image_set_partial_upload(AthenaImage *image, bool on)
+{
+	if (!image || !image->surface)
+		return false;
+	if (image->surface->PartialUpload != on) {
+		/* The resident bands were tracked for the old mode. */
+		graphics_surface_invalidate(image->surface);
+		image->surface->PartialUpload = on;
+	}
+	return true;
+}
+
 bool athena_image_lock(AthenaImage *image)
 {
 	int result;

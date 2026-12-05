@@ -108,7 +108,8 @@ AthenaImagePool *athena_image_pool_create(unsigned slots, size_t pixel_bytes);
 /* Returns false while images still own slots; retry after destroying them. */
 bool athena_image_pool_destroy(AthenaImagePool *pool);
 void athena_image_pool_stats(const AthenaImagePool *pool, AthenaImagePoolStats *out);
-/* Main thread. Fill surface->Mem/Clut before any draw, then destroy to return the slot. */
+/* Main thread. Fill surface->Mem/Clut before any draw, then destroy to return the slot.
+ * Pool images and decoded pages have partial upload on (athena_image_set_partial_upload). */
 AthenaImage *athena_image_pool_acquire(AthenaImagePool *pool, unsigned width,
     unsigned height, unsigned bpp);
 /* Main thread. On failure the slot is returned to the pool. */
@@ -156,6 +157,15 @@ void athena_image_draw_triangles(AthenaImage *image, prim_tex_gouraud_triangle *
 void athena_image_draw_triangles_ex(AthenaImage *image, prim_tex_gouraud_triangle *list,
     int count, eColorFunctions function);
 bool athena_image_lock(AthenaImage *image);
+/*
+ * Main thread. With partial upload on, a draw sends to VRAM only the bands of
+ * rows it samples, and later draws send the bands still missing: atlases with
+ * many sprites per texture upload a fraction of each page. For textures the
+ * GS only samples (never a render target or copy destination) and draws with
+ * V inside the image. Lock and upload still make the whole image resident.
+ * Changing it drops the image's VRAM copy. Returns false for no image.
+ */
+bool athena_image_set_partial_upload(AthenaImage *image, bool on);
 /*
  * Main thread only: makes a loaded image resident in VRAM now, and locks it
  * when `lock` is set. On failure the image is marked failed at the "upload"

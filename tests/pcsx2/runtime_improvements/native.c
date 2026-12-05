@@ -190,6 +190,83 @@ static void pages(void)
     pass &= overflow && athena_image_upload(overflow, false) == 0;
     athena_image_destroy(overflow);
     report("pool-upload-failure", pass);
+
+    /*
+     * Partial upload (pool images have it on). 512 rows in 32 bands of 16:
+     * rows [32, 64) plus the filter margin send bands 1-4 in one run, the
+     * same rows again send nothing, rows [0, 8) and [300, 310) send band 0
+     * and bands 18-19, and a lock sends the 25 bands left in 2 runs. On
+     * screen, each partial sprite (left) must match the same rows of a whole
+     * upload (right): the pattern alternates every 16 columns, so a band
+     * read from the wrong place shows.
+     */
+    AthenaImage *partial = athena_image_pool_acquire(pool, 512, 512, 8);
+    AthenaImage *whole = athena_image_pool_acquire(pool, 512, 512, 8);
+    pass = partial && whole && athena_image_set_partial_upload(whole, false);
+    if (pass) {
+        uint8_t *px = (uint8_t *)partial->surface->Mem;
+        uint32_t *clut = partial->surface->Clut;
+        for (unsigned y = 0; y < 512; y++)
+            for (unsigned x = 0; x < 512; x++)
+                px[y * 512 + x] = (uint8_t)((y / 16) * 8 + x / 64 + ((x / 16) & 1) * 128);
+        for (unsigned i = 0; i < 256; i++)
+            clut[i] = 0x80000000u | ((i * 29) & 0xff) << 16 | ((i * 97) & 0xff) << 8 | ((i * 53) & 0xff);
+        memcpy(whole->surface->Mem, px, PAGE_BYTES);
+        memcpy(whole->surface->Clut, clut, 1024);
+        AthenaVramStats vram;
+        clearScreen(0x80101010);
+        flipScreen();
+        texture_manager_stats_read(&vram);
+        uint64_t runs = vram.partial_runs, reused = vram.partial_bands_reused;
+
+        athena_image_draw(partial, 40, 60, 256, 32, 0, 32, 512, 64, 0, 0x80808080);
+        athena_image_draw(whole, 340, 60, 256, 32, 0, 32, 512, 64, 0, 0x80808080);
+        flipScreen();
+        texture_manager_stats_read(&vram);
+        unsigned first = vram.uploaded_bytes_last_frame;
+        unsigned first_runs = (unsigned)(vram.partial_runs - runs);
+        runs = vram.partial_runs;
+
+        athena_image_draw(partial, 40, 60, 256, 32, 0, 32, 512, 64, 0, 0x80808080);
+        athena_image_draw(whole, 340, 60, 256, 32, 0, 32, 512, 64, 0, 0x80808080);
+        athena_image_draw(partial, 40, 120, 256, 40, 0, 300, 512, 310, 0, 0x80808080);
+        athena_image_draw(whole, 340, 120, 256, 40, 0, 300, 512, 310, 0, 0x80808080);
+        athena_image_draw(partial, 40, 20, 256, 16, 0, 0, 512, 8, 0, 0x80808080);
+        athena_image_draw(whole, 340, 20, 256, 16, 0, 0, 512, 8, 0, 0x80808080);
+        flipScreen();
+        texture_manager_stats_read(&vram);
+        unsigned second = vram.uploaded_bytes_last_frame;
+        unsigned second_runs = (unsigned)(vram.partial_runs - runs);
+        unsigned second_reused = (unsigned)(vram.partial_bands_reused - reused);
+        runs = vram.partial_runs;
+
+        pass &= athena_image_lock(partial);
+        texture_manager_stats_read(&vram);
+        unsigned lock_runs = (unsigned)(vram.partial_runs - runs);
+        evidence("ATHENA_IMPROVEMENTS PARTIAL first=%u runs=%u second=%u runs=%u reused=%u lockRuns=%u\n",
+            first, first_runs, second, second_runs, second_reused, lock_runs);
+        pass &= first == PAGE_BYTES + 1024 + 4 * 8192 + 1024 && first_runs == 1;
+        pass &= second == 3 * 8192 && second_runs == 2 && second_reused == 4;
+        pass &= lock_runs == 2;
+
+        evidence("ATHENA_IMPROVEMENTS PARTIAL_SCREEN\n");
+        for (int frame = 0; frame < 60; frame++) {
+            clearScreen(0x80101010);
+            athena_image_draw(partial, 40, 60, 256, 32, 0, 32, 512, 64, 0, 0x80808080);
+            athena_image_draw(whole, 340, 60, 256, 32, 0, 32, 512, 64, 0, 0x80808080);
+            athena_image_draw(partial, 40, 120, 256, 40, 0, 300, 512, 310, 0, 0x80808080);
+            athena_image_draw(whole, 340, 120, 256, 40, 0, 300, 512, 310, 0, 0x80808080);
+            athena_image_draw(partial, 40, 20, 256, 16, 0, 0, 512, 8, 0, 0x80808080);
+            athena_image_draw(whole, 340, 20, 256, 16, 0, 0, 512, 8, 0, 0x80808080);
+            athena_image_draw(partial, 40, 180, 256, 256, 0, 0, 512, 512, 0, 0x80808080);
+            athena_image_draw(whole, 340, 180, 256, 256, 0, 0, 512, 512, 0, 0x80808080);
+            flipScreen();
+        }
+        athena_image_unlock(partial);
+    }
+    athena_image_destroy(partial);
+    athena_image_destroy(whole);
+    report("partial-upload", pass);
 done:
     if (pool && !athena_image_pool_destroy(pool))
         report("pool-destroy", false);

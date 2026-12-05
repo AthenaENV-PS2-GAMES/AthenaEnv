@@ -94,6 +94,7 @@ AthenaImage *athena_image_pool_acquire(AthenaImagePool *pool, unsigned width,
             break;
 
         slot->used = true;
+        image->surface->PartialUpload = 1;
         image->pixel_owner = slot;
         image->release_pixel_owner = release_slot;
         if (++pool->stats.used > pool->stats.peak)
@@ -172,6 +173,7 @@ AthenaPageResult athena_image_decode_page(const void *data, size_t size, AthenaI
     }
     image->pixel_owner = storage;
     image->release_pixel_owner = release_heap_page;
+    image->surface->PartialUpload = 1;
 
     result = decode_into(image, &page);
     if (result != ATHENA_PAGE_OK) {

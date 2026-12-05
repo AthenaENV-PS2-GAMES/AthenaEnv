@@ -517,6 +517,8 @@ static JSValue athena_system_get_graphics_memory_stats(JSContext *ctx,JSValue th
     FIELD("allocatedTextures",v.allocated_textures);
     FIELD("uploadedBytesLastFrame",v.uploaded_bytes_last_frame);
     FIELD("evictionsLastFrame",v.evictions_last_frame);
+    FIELD("partialRuns",v.partial_runs);
+    FIELD("partialBandsReused",v.partial_bands_reused);
     FIELD("evictions",v.evictions); FIELD("allocationFailures",v.allocation_failures);
     FIELD("queueCancellations",v.queue_cancellations); FIELD("linearRetirements",v.linear_retirements);
     FIELD("macroblockRetirements",v.macroblock_retirements); FIELD("queuedUploads",v.queued_uploads);

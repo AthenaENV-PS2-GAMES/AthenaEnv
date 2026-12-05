@@ -383,6 +383,57 @@ void draw_triangle_gouraud_list(float x, float y, prim_gouraud_triangle *list, i
 	}
 }
 
+/*
+ * Binds `source` for a draw that samples V in [lo, hi]. Only a PartialUpload
+ * surface uses the range (graphics_surface_bind_rows); the rest bind whole.
+ */
+static inline void v_extend(float v, float *lo, float *hi)
+{
+	if (v < *lo) *lo = v;
+	if (v > *hi) *hi = v;
+}
+
+static int bind_tri_list(GSSURFACE *source, const prim_tex_triangle *list, int n)
+{
+	float lo = 1e30f, hi = -1e30f;
+
+	if (!source->PartialUpload)
+		return graphics_surface_bind(source, true);
+	for (int i = 0; i < n; i++) {
+		v_extend(list[i].v, &lo, &hi);
+		v_extend(list[i].v2, &lo, &hi);
+		v_extend(list[i].v3, &lo, &hi);
+	}
+	return graphics_surface_bind_rows(source, true, lo, hi);
+}
+
+static int bind_gouraud_list(GSSURFACE *source, const prim_tex_gouraud_triangle *list, int n)
+{
+	float lo = 1e30f, hi = -1e30f;
+
+	if (!source->PartialUpload)
+		return graphics_surface_bind(source, true);
+	for (int i = 0; i < n; i++) {
+		v_extend(list[i].v, &lo, &hi);
+		v_extend(list[i].v2, &lo, &hi);
+		v_extend(list[i].v3, &lo, &hi);
+	}
+	return graphics_surface_bind_rows(source, true, lo, hi);
+}
+
+static int bind_sprite_list(GSSURFACE *source, const prim_tex_sprite *list, int n)
+{
+	float lo = 1e30f, hi = -1e30f;
+
+	if (!source->PartialUpload)
+		return graphics_surface_bind(source, true);
+	for (int i = 0; i < n; i++) {
+		v_extend(list[i].v1, &lo, &hi);
+		v_extend(list[i].v2, &lo, &hi);
+	}
+	return graphics_surface_bind_rows(source, true, lo, hi);
+}
+
 void draw_tex_triangle_list(GSSURFACE* source, float x, float y, prim_tex_triangle *list, int list_size) {
 	int capacity;
 	if (!source || !list || list_size <= 0)
@@ -401,7 +452,7 @@ void draw_tex_triangle_list(GSSURFACE* source, float x, float y, prim_tex_triang
 		}
 		return;
 	}
-    int texture_id = graphics_surface_bind(source, true);
+    int texture_id = bind_tri_list(source, list, list_size);
 	if (texture_id == GRAPHICS_BIND_ERROR)
 		return;
 
@@ -484,7 +535,7 @@ void draw_tex_triangle_gouraud_list_ex(GSSURFACE *source, float x, float y,
 		}
 		return;
 	}
-    int texture_id = graphics_surface_bind(source, true);
+    int texture_id = bind_gouraud_list(source, list, list_size);
 	if (texture_id == GRAPHICS_BIND_ERROR)
 		return;
 
@@ -615,7 +666,7 @@ void draw_image_list(GSSURFACE* source, float x, float y, prim_tex_sprite *list,
 		}
 		return;
 	}
-    int texture_id = graphics_surface_bind(source, true);
+    int texture_id = bind_sprite_list(source, list, list_size);
 	if (texture_id == GRAPHICS_BIND_ERROR)
 		return;
 
@@ -700,7 +751,7 @@ static void emit_tex_quad(GSSURFACE *source, const float xs[4], const float ys[4
 	const float us[4] = { startx, startx, endx, endx };
 	const float vs[4] = { starty, endy, starty, endy };
 
-	int texture_id = graphics_surface_bind(source, true);
+	int texture_id = graphics_surface_bind_rows(source, true, starty, endy);
 	if (texture_id == GRAPHICS_BIND_ERROR)
 		return;
 
@@ -881,7 +932,7 @@ void draw_image(GSSURFACE* source, float x, float y, float width, float height, 
 		height = ys[3] - ys[0];
 	}
 
-    int texture_id = graphics_surface_bind(source, true);
+    int texture_id = graphics_surface_bind_rows(source, true, starty, endy);
 	if (texture_id == GRAPHICS_BIND_ERROR)
 		return;
 
@@ -961,7 +1012,7 @@ void draw_image_rotate(GSSURFACE* source, float x, float y, float width, float h
 		return;
 	}
 
-    int texture_id = graphics_surface_bind(source, true);
+    int texture_id = graphics_surface_bind_rows(source, true, starty, endy);
 	if (texture_id == GRAPHICS_BIND_ERROR)
 		return;
 

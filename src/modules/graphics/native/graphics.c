@@ -372,6 +372,32 @@ int graphics_surface_bind(GSSURFACE *surface, bool async)
 	return result;
 }
 
+int graphics_surface_bind_rows(GSSURFACE *surface, bool async, float v0, float v1)
+{
+	int row0 = 0, row1 = 0;
+
+	if (!surface || !surface->PartialUpload)
+		return graphics_surface_bind(surface, async);
+	if (v0 > v1) {
+		float t = v0;
+		v0 = v1;
+		v1 = t;
+	}
+	/* Out of the texture (wrapping, or NaN): every row. */
+	if (v0 >= -0.5f && v1 <= (float)surface->Height + 0.5f) {
+		row0 = (int)floorf(v0);
+		row1 = (int)ceilf(v1);
+		if (row1 <= row0)
+			row1 = row0 + 1;
+	}
+	if (surface->Width == 0 || surface->Height == 0)
+		return GRAPHICS_BIND_ERROR;
+	graphics_service_init();
+	if (!graphics_service_initialized || !gsGlobal)
+		return GRAPHICS_BIND_ERROR;
+	return texture_manager_bind_rows(gsGlobal, surface, async, row0, row1);
+}
+
 int graphics_surface_bind_sync(GSSURFACE *surface)
 {
 	int result = graphics_surface_bind(surface, false);
