@@ -1,3 +1,4 @@
+#include <libpad.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <stdbool.h>
@@ -545,6 +546,8 @@ static void readiness(void)
     }
     evidence("ATHENA_IMPROVEMENTS RPC padReady=%u waitMs=%.3f\n",
         ready, athena_profiler_ticks_to_ms(athena_profiler_elapsed(start, TICK())));
+    evidence("ATHENA_IMPROVEMENTS RPC padState=%d modeId=%d\n",
+        padGetState(0, 0), padInfoMode(0, 0, PAD_MODECURID, 0));
 
     if (!pad_parallel) {
         job = athena_sfx_load_async("pad.adp", &job_result);
