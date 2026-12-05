@@ -557,6 +557,8 @@ void draw_triangle_gouraud_list(float x, float y, prim_gouraud_triangle *list, i
 void draw_tex_triangle_list(GSSURFACE* source, float x, float y, prim_tex_triangle *list, int list_size);
 
 void draw_tex_triangle_gouraud_list(GSSURFACE* source, float x, float y, prim_tex_gouraud_triangle *list, int list_size);
+void draw_tex_triangle_gouraud_list_ex(GSSURFACE *source, float x, float y,
+    prim_tex_gouraud_triangle *list, int list_size, eColorFunctions function);
 
 void draw_image_list(GSSURFACE* source, float x, float y, prim_tex_sprite *list, int list_size);
 

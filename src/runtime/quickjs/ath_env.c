@@ -379,7 +379,12 @@ const char* run_script(const char* script, bool isBuffer)
 #ifdef ATHENA_MODULE_GAMEPAD
     exit_script_thread = GetThreadId();
 #endif
+#ifdef ATHENA_QUICKJS_FAST_ALLOC
+    extern JSRuntime *athena_js_new_fast_runtime(void);
+    JSRuntime *rt = athena_js_new_fast_runtime();
+#else
     JSRuntime *rt = JS_NewRuntime(); 
+#endif
     if (!rt) { 
         athena_js_gil_unlock();
         athena_js_gil_destroy();

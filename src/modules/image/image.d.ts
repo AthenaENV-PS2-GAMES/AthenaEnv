@@ -95,6 +95,18 @@ type ImageOptions = {
 };
 
 declare class Image {
+    /** Allocates a zeroed, DMA-aligned ArrayBuffer for fromIndexed(). */
+    static allocDmaBuffer(size: number): ArrayBuffer;
+
+    /** Wraps GS-ready T4/T8 indices and a CT32 CSM1 palette without copying.
+     * Use separate buffers from allocDmaBuffer(). Leave them unchanged while
+     * the image is in use. The image keeps the allocations alive. */
+    static fromIndexed(width: number, height: number, bpp: 4 | 8,
+        pixels: ArrayBuffer, palette: ArrayBuffer): Image;
+
+    /** Drains uploads and invalidates an unlocked borrowed image for edits in place. */
+    beginUpdate(): boolean;
+
     /** Loads an image from `path`, or creates an empty image when omitted. */
     constructor(options?: ImageOptions);
     constructor(path: string, options?: ImageOptions);

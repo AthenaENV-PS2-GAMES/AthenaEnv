@@ -38,7 +38,10 @@ typedef struct {
     unsigned nodes, peak_used, diagnostics_enabled;
     uint64_t evictions, allocation_failures, queue_cancellations;
     uint64_t linear_retirements, macroblock_retirements;
-    unsigned queued_uploads, pending_surfaces;
+    /* Allocator membership and DMA state are independent. */
+    unsigned resident_textures, allocated_textures, queued_uploads, pending_surfaces;
+    unsigned uploaded_bytes_last_frame;
+    uint64_t evictions_last_frame;
     size_t pending_cpu_payload;
     AthenaVramInterval intervals[ATHENA_VRAM_INTERVALS];
 } AthenaVramStats;

@@ -92,7 +92,7 @@ static void image_update_ready(AthenaImage *image)
  */
 static int image_check_owned(JSContext *ctx, const AthenaImage *image)
 {
-	if (!image->owns_surface) {
+	if (!image->owns_surface || image->borrowed_pixels) {
 		JS_ThrowTypeError(ctx, "cannot change the storage of a borrowed Image");
 		return 0;
 	}
@@ -1074,6 +1074,8 @@ static JSValue image_draw_quads(JSContext *ctx, JSValueConst this_val, int argc,
 	return JS_UNDEFINED;
 }
 
+static JSValue image_begin_update(JSContext *, JSValueConst, int, JSValueConst *);
+
 static const JSCFunctionListEntry image_proto_funcs[] = {
 	JS_CFUNC_DEF("draw", 2, image_draw),
 	JS_CFUNC_DEF("drawList", 2, image_draw_list),
@@ -1085,6 +1087,7 @@ static const JSCFunctionListEntry image_proto_funcs[] = {
 	JS_CFUNC_DEF("status", 0, image_status),
 	JS_CFUNC_DEF("error", 0, image_error),
 	JS_CFUNC_DEF("free", 0, image_free),
+	JS_CFUNC_DEF("beginUpdate", 0, image_begin_update),
 	JS_CFUNC_DEF("lock", 0, image_lock),
 	JS_CFUNC_DEF("unlock", 0, image_unlock),
 	JS_CFUNC_DEF("locked", 0, image_locked),
@@ -1107,8 +1110,124 @@ static const JSCFunctionListEntry image_proto_funcs[] = {
 	JS_CGETSET_MAGIC_DEF("renderable", image_get_uint, image_set_uint, 9),
 };
 
+typedef struct {
+	uint8_t *data;
+	size_t size;
+	unsigned references;
+} ImageDmaBuffer;
+
+typedef struct {
+	ImageDmaBuffer *pixels;
+	ImageDmaBuffer *clut;
+} ImageIndexedOwner;
+
+static void image_dma_release(ImageDmaBuffer *buffer)
+{
+	if (--buffer->references == 0) {
+		free(buffer->data);
+		free(buffer);
+	}
+}
+
+static void image_dma_finalizer(JSRuntime *rt, void *opaque, void *ptr)
+{
+	(void)rt;
+	(void)ptr;
+	image_dma_release(opaque);
+}
+
+static void image_indexed_release(void *opaque)
+{
+	ImageIndexedOwner *owner = opaque;
+	image_dma_release(owner->pixels);
+	image_dma_release(owner->clut);
+	free(owner);
+}
+
+static JSValue image_dma_buffer(JSContext *ctx, JSValueConst self, int argc,
+	JSValueConst *argv)
+{
+	uint64_t size;
+	(void)self;
+	if (!image_argc(ctx, argc, 1, 1, "Image.allocDmaBuffer") ||
+		JS_ToIndex(ctx, &size, argv[0]))
+		return JS_EXCEPTION;
+	if (!size || size > 1024u * 1024u)
+		return JS_ThrowRangeError(ctx, "invalid image DMA buffer size");
+
+	ImageDmaBuffer *owner = malloc(sizeof(*owner));
+	if (!owner)
+		return JS_ThrowOutOfMemory(ctx);
+	size_t capacity = ((size_t)size + 15) & ~(size_t)15;
+	uint8_t *data = memalign(128, capacity);
+	if (!data) {
+		free(owner);
+		return JS_ThrowOutOfMemory(ctx);
+	}
+	memset(data, 0, capacity);
+	*owner = (ImageDmaBuffer){data, capacity, 1};
+	JSValue value = JS_NewArrayBuffer(ctx, data, size, image_dma_finalizer, owner, false);
+	if (JS_IsException(value))
+		image_dma_release(owner);
+	return value;
+}
+
+static JSValue image_create_indexed(JSContext *ctx, JSValueConst self, int argc,
+	JSValueConst *argv)
+{
+	uint64_t width, height, bpp;
+	(void)self;
+	if (!image_argc(ctx, argc, 5, 5, "Image.fromIndexed") ||
+		JS_ToIndex(ctx, &width, argv[0]) || JS_ToIndex(ctx, &height, argv[1]) ||
+		JS_ToIndex(ctx, &bpp, argv[2]))
+		return JS_EXCEPTION;
+	if (!width || width > 1024 || !height || height > 1024 ||
+		(bpp != 4 && bpp != 8) || (bpp == 4 && width % 2))
+		return JS_ThrowRangeError(ctx, "invalid indexed image dimensions or bpp");
+	ImageDmaBuffer *pixels = JS_GetArrayBufferOwner(argv[3], image_dma_finalizer);
+	ImageDmaBuffer *clut = JS_GetArrayBufferOwner(argv[4], image_dma_finalizer);
+	if (!pixels || !clut || pixels == clut)
+		return JS_ThrowTypeError(ctx, "pixels and palette must be separate Image DMA buffers");
+	size_t pixel_length, clut_length;
+	JS_GetArrayBuffer(ctx, &pixel_length, argv[3]);
+	JS_GetArrayBuffer(ctx, &clut_length, argv[4]);
+	if (pixel_length != width * height * bpp / 8 || clut_length != (bpp == 4 ? 64 : 1024))
+		return JS_ThrowRangeError(ctx, "invalid indexed image buffer length");
+
+	ImageIndexedOwner *owner = malloc(sizeof(*owner));
+	if (!owner)
+		return JS_ThrowOutOfMemory(ctx);
+	AthenaImage *image = athena_image_create_indexed_borrowed(width, height, bpp,
+		pixels->data, pixels->size, clut->data, clut_length);
+	if (!image) {
+		free(owner);
+		return JS_ThrowOutOfMemory(ctx);
+	}
+	*owner = (ImageIndexedOwner){pixels, clut};
+	pixels->references++;
+	clut->references++;
+	image->pixel_owner = owner;
+	image->release_pixel_owner = image_indexed_release;
+	JSValue value = athena_image_to_value(ctx, image);
+	if (JS_IsException(value))
+		athena_image_destroy(image);
+	return value;
+}
+
+static JSValue image_begin_update(JSContext *ctx, JSValueConst self, int argc,
+	JSValueConst *argv)
+{
+	(void)argv;
+	if (!image_argc(ctx, argc, 0, 0, "Image.beginUpdate"))
+		return JS_EXCEPTION;
+	AthenaImage *image = image_this(ctx, self);
+	return image ? JS_NewBool(ctx, athena_image_begin_update(image)) : JS_EXCEPTION;
+}
+
 static const JSCFunctionListEntry image_static_funcs[] = {
 	JS_CFUNC_DEF("copyVRAMBlock", 6, image_copy_vram_block),
+	JS_CFUNC_DEF("allocDmaBuffer", 1, image_dma_buffer),
+	JS_CFUNC_DEF("fromIndexed", 5, image_create_indexed),
 };
 
 static int image_module_init(JSContext *ctx, JSModuleDef *module)

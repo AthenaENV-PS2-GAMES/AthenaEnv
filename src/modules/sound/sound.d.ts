@@ -102,6 +102,11 @@ declare namespace Sound {
         wasted: number;
         /** Samples loaded. */
         samples: number;
+        eeBytes: number;
+        eeBudget: number;
+        eeEvictions: number;
+        streamUnderruns: number;
+        streamPreloadUsed: number;
     }
 
     interface FadeOptions {
@@ -178,6 +183,8 @@ declare namespace Sound {
 
     /** A WAV or Ogg Vorbis file streamed from storage while it plays. */
     class Stream {
+        /** Loads a WAV/OGG into the EE budget during a loading screen. */
+        static preload(path: string): Stream;
         /** Opens `path`; also callable without `new`. Does not start playback. */
         constructor(path: string);
         /**
@@ -235,6 +242,8 @@ declare namespace Sound {
 
     /** An ADPCM sample resident in SPU2 memory. */
     class Sfx {
+        /** Copies APCM data into the EE cache; defer postpones upload until play(). */
+        static fromMemory(data: ArrayBuffer, defer?: boolean): Sfx;
         /** Loads and uploads `path` (.adp); also callable without `new`. */
         constructor(path: string);
         /**

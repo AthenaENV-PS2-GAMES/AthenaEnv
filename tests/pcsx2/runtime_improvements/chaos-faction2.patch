@@ -1,0 +1,1161 @@
+diff --git a/native/app/audio.c b/native/app/audio.c
+--- a/native/app/audio.c
++++ b/native/app/audio.c
+@@ -5,6 +5,9 @@
+ #include "audio.h"
+ #include "pages.h"
+
++#include <fcntl.h>
++#include <limits.h>
++#include <unistd.h>
+ #include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -15,8 +18,11 @@
+ extern float player_clock;
+
+ #ifndef CF2_HOST
+-#include "../modules/sound/include/athena/sound.h"
++#include <athena/disc_io.h>
++#include <athena/iop_manager.h>
++#include <athena/sound.h>
+ #define HAS_AUDIO 1
++void cf2_tour_log(const char *format, ...);
+ #else
+ #define HAS_AUDIO 0
+ #endif
+@@ -24,7 +30,7 @@
+ typedef struct {
+     int ms, music, bytes, voice;   /* voice: a character voice (pinned bank, game/audio.js voiceNames) */
+     uint32_t pak_off, pak_size;    /* in audio/sfx.pak (sfx_index.json) */
+-    char ima;                      /* the music has an .ima (music_ima.json) */
++    char ogg;                      /* the music has an .ogg (music_ogg.json) */
+ } SoundInfo;
+
+ typedef struct {
+@@ -59,15 +65,10 @@
+ static int n_waiting, cap_waiting;
+ static int loaded_this_tick;
+ static int bank_queue[256], n_bank;
+-/* "intro N" -> "loop N": the loop's .ima is read a few KB per tick while the intro plays (cf2_ima_prefetch_step) */
++/* Map each intro to its companion loop. */
+ static struct { int sid, intro; char key[16]; } tracks[64];
+ static int n_tracks;
+ static int next_track[4096];
+-static char prefetch_path[160];
+-int cf2_ima_prefetch_step(const char *path, uint32_t budget);
+-uint32_t athena_system_get_free_memory_native(void);
+-static uint32_t free_memory_kb(void) { return athena_system_get_free_memory_native() >> 10; }
+-
+ #if HAS_AUDIO
+ typedef struct { AthenaSfx *sfx; float used; int pinned; } CacheE;
+ static CacheE *cache[4096];
+@@ -76,6 +77,46 @@
+ static char stream_key[32];
+ static int stream_vol = -1;
+ static uint32_t seen_ends, seen_loops;
++static AthenaSoundStream *prepared_tracks[2];
++static int prepared_sids[2];
++static AthenaSoundPreparation *pending_track;
++static int pending_sid;
++
++static void clear_prepared_tracks(void) {
++    athena_sound_prepare_destroy(pending_track);
++    pending_track = NULL;
++    pending_sid = 0;
++    for (int index = 0; index < 2; index++) {
++        athena_sound_stream_destroy(prepared_tracks[index]);
++        prepared_tracks[index] = NULL;
++        prepared_sids[index] = 0;
++    }
++}
++
++static void music_path(int sid, const char *file, char *path, size_t capacity) {
++    if (sid > 0 && sid < MAX_SID && info[sid].ogg)
++        snprintf(path, capacity, "%saudio/m%d.ogg", base_dir, sid);
++    else
++        snprintf(path, capacity, "%saudio/%s", base_dir, file);
++}
++
++static void track_path(int sid, char *path, size_t capacity) {
++    char file[32];
++    snprintf(file, sizeof file, "m%d.wav", sid);
++    music_path(sid, file, path, capacity);
++}
++
++static AthenaSoundStream *take_track(int sid) {
++    for (int index = 0; index < 2; index++) {
++        if (!prepared_tracks[index] || prepared_sids[index] != sid)
++            continue;
++        AthenaSoundStream *result = prepared_tracks[index];
++        prepared_tracks[index] = NULL;
++        prepared_sids[index] = 0;
++        return result;
++    }
++    return NULL;
++}
+
+ static uint32_t spu_free(void) {
+     AthenaSoundMemoryStats st;
+@@ -169,13 +210,13 @@
+         }
+     }
+     free(text);
+-    snprintf(path, sizeof path, "%saudio/music_ima.json", base);
++    snprintf(path, sizeof path, "%saudio/music_ogg.json", base);
+     text = (char *)cf2_read_file(path, &len);
+     if (text && js_json_parse(text, len, &m) && m.tag == V_OBJ)
+         for (uint32_t i = 0; i < m.o->len; i++) {
+             Str *f = rt_tostr(m.o->elems[i]);
+             int sid = f->s[0] == 'm' ? atoi(f->s + 1) : -1;
+-            if (sid >= 0 && sid < MAX_SID) info[sid].ima = 1;
++            if (sid >= 0 && sid < MAX_SID) info[sid].ogg = 1;
+         }
+     free(text);
+ #if HAS_AUDIO
+@@ -221,31 +262,96 @@
+ static Inst *music;
+
+ #if HAS_AUDIO
+-static void sfx_path(int sid, char *out, size_t cap) {
+-    if (has_pak && info[sid].pak_size) snprintf(out, cap, "%saudio/sfx.pak#%u#%u", base_dir, (unsigned)info[sid].pak_off, (unsigned)info[sid].pak_size);
+-    else snprintf(out, cap, "%saudio/s%d.adp", base_dir, sid);
+-}
+-
+-static int load_sample(int sid, int pinned) {
++static int sfx_pack = -1;
++static unsigned sfx_pack_session;
++
++static void sfx_pack_path(char *path, size_t capacity) {
++    snprintf(path, capacity, "%saudio/sfx.pak", base_dir);
++}
++
++static int open_sfx_pack(void) {
++    unsigned session = iopman_reset_count();
++    if (sfx_pack >= 0 && sfx_pack_session == session)
++        return sfx_pack;
++    /* The old IOP discarded its descriptors. Closing one here could close a reused descriptor. */
++    sfx_pack_session = session;
+     char path[160];
+-    sfx_path(sid, path, sizeof path);
+-    int r = 0;
+-    uint32_t t0 = cf2_now_ms();
+-    AthenaSfx *sfx = athena_sfx_load(path, &r);
+-    uint32_t dt = cf2_now_ms() - t0;
+-    if (cf2_diag && dt > 20) printf("CF2_SLOWSND load %d %ums pinned=%d\n", sid, (unsigned)dt, pinned);
+-    if (!sfx) {
+-        printf("CF2_AUDIO load %d %s %s\n", sid, athena_sound_result_code(r), athena_sound_error_detail());
++    sfx_pack_path(path, sizeof path);
++    bool locked = athena_disc_io_begin(athena_disc_io_path(path));
++    sfx_pack = open(path, O_RDONLY);
++    athena_disc_io_end(locked);
++    return sfx_pack;
++}
++
++static AthenaSfx *cache_packed_sample(int pack, int sid, int *result) {
++    *result = ATHENA_SOUND_ERR_READ;
++    size_t size = info[sid].pak_size;
++    if (!size || size > INT_MAX || info[sid].pak_off > LONG_MAX)
++        return NULL;
++    unsigned char *data = malloc(size);
++    if (!data) {
++        *result = ATHENA_SOUND_ERR_MEMORY;
++        return NULL;
++    }
++    bool optical = athena_disc_io_path(base_dir);
++    bool locked = athena_disc_io_begin(optical);
++    bool read_ok = lseek(pack, (off_t)info[sid].pak_off, SEEK_SET) == (off_t)info[sid].pak_off;
++    athena_disc_io_end(locked);
++    size_t done = 0;
++    while (read_ok && done < size) {
++        size_t count = size - done;
++        if (count > ATHENA_DISC_READ_CHUNK) count = ATHENA_DISC_READ_CHUNK;
++        locked = athena_disc_io_begin(optical);
++        ssize_t received = read(pack, data + done, count);
++        athena_disc_io_end(locked);
++        read_ok = received > 0;
++        if (read_ok) done += (size_t)received;
++    }
++    AthenaSfx *sfx = NULL;
++    if (read_ok)
++        sfx = athena_sfx_cache_memory(data, size, result);
++    free(data);
++    return sfx;
++}
++
++static int keep_sample(int sid, AthenaSfx *sfx, int pinned) {
++    CacheE *e = calloc(1, sizeof(*e));
++    if (!e) {
++        athena_sfx_destroy(sfx);
+         return 0;
+     }
+-    CacheE *e = calloc(1, sizeof(CacheE));
+     e->sfx = sfx;
+     e->used = now();
+     e->pinned = pinned;
+     cache[sid] = e;
+-    if (n_order < 512) order[n_order++] = sid;
++    order[n_order++] = sid;
+     count.loads++;
+     return 1;
++}
++
++static int load_sample(int sid, int pinned) {
++    if (cache[sid]) return 1;
++    if (n_order == sizeof(order) / sizeof(order[0])) return 0;
++    int result = ATHENA_SOUND_ERR_OPEN;
++    uint32_t t0 = cf2_now_ms();
++    AthenaSfx *sfx = NULL;
++    char path[160];
++    if (has_pak && info[sid].pak_size) {
++        sfx_pack_path(path, sizeof path);
++        int pack = open_sfx_pack();
++        if (pack >= 0)
++            sfx = athena_sfx_load_file_range(path, pack, info[sid].pak_off, info[sid].pak_size, &result);
++    } else {
++        snprintf(path, sizeof path, "%saudio/s%d.adp", base_dir, sid);
++        sfx = athena_sfx_load(path, &result);
++    }
++    uint32_t dt = cf2_now_ms() - t0;
++    if (cf2_diag && dt > 20) printf("CF2_SLOWSND load %d %ums pinned=%d\n", sid, (unsigned)dt, pinned);
++    if (!sfx) {
++        printf("CF2_AUDIO load %d %s %s\n", sid, athena_sound_result_code(result), athena_sound_error_detail());
++        return 0;
++    }
++    return keep_sample(sid, sfx, pinned);
+ }
+
+ static int sfx_playing(int sid) {
+@@ -336,12 +442,20 @@
+     if (!stream) {
+         char path[160];
+         int sid = file[0] == 'm' ? atoi(file + 1) : -1;
+-        if (sid >= 0 && sid < MAX_SID && info[sid].ima) snprintf(path, sizeof path, "%saudio/m%d.ima", base_dir, sid);
+-        else snprintf(path, sizeof path, "%saudio/%s", base_dir, file);
++        music_path(sid, file, path, sizeof path);
+         int r = 0;
+         uint32_t t0 = cf2_now_ms();
+-        stream = athena_sound_stream_open(path, &r);
++        stream = take_track(sid);
++        bool prepared = stream != NULL;
++        if (!stream && pending_track) {
++            athena_sound_prepare_destroy(pending_track);
++            pending_track = NULL;
++            pending_sid = 0;
++        }
++        if (!stream) stream = athena_sound_stream_open(path, &r);
+         uint32_t dt = cf2_now_ms() - t0;
++        if (cf2_diag && sid > 0)
++            cf2_tour_log("CF2_TRACK %s prepared=%d ms=%u\n", path, prepared, (unsigned)dt);
+         if (cf2_diag && dt > 20) printf("CF2_SLOWSND open %s %ums\n", path, (unsigned)dt);
+         if (!stream) {
+             printf("CF2_AUDIO stream %s %s\n", path, athena_sound_result_code(r));
+@@ -397,7 +511,12 @@
+         /* the music ends when the stream really ends (the game clock can lag behind, game/audio.js) */
+         if (stream && !strcmp(stream_key, file)) in->real = 1;
+         int nx = next_track[sid];
+-        if (nx && info[nx].ima) snprintf(prefetch_path, sizeof prefetch_path, "%saudio/m%d.ima", base_dir, nx);
++        if (nx && !pending_track && (!prepared_tracks[1] || prepared_sids[1] != nx)) {
++            char path[160];
++            track_path(nx, path, sizeof path);
++            pending_track = athena_sound_prepare_begin(path, NULL);
++            pending_sid = nx;
++        }
+ #endif
+     } else if (HAS_AUDIO) {
+         if (request_sample(sid)) voice_on(in);
+@@ -560,16 +679,20 @@
+     float t = now();
+     loaded_this_tick = 0;
+ #if HAS_AUDIO
+-    if (prefetch_path[0]) {
++    if (pending_track) {
+         uint32_t t0 = cf2_now_ms();
+-        int r = cf2_ima_prefetch_step(prefetch_path, 16384);
++        int result = athena_sound_prepare_step(pending_track, ATHENA_DISC_READ_CHUNK);
+         uint32_t dt = cf2_now_ms() - t0;
+         if (cf2_diag && dt > 30) printf("CF2_SLOWSND prefetch %ums\n", (unsigned)dt);
+-        if (r) {
+-            if (r < 0) printf("CF2_AUDIO prefetch failed %s\n", prefetch_path);
+-            prefetch_path[0] = 0;
+-        }
+-        loaded_this_tick = 1;   /* one disc read per tick */
++        if (result) {
++            athena_sound_stream_destroy(prepared_tracks[1]);
++            prepared_tracks[1] = athena_sound_prepare_take(pending_track);
++            prepared_sids[1] = prepared_tracks[1] ? pending_sid : 0;
++            athena_sound_prepare_destroy(pending_track);
++            pending_track = NULL;
++            pending_sid = 0;
++        }
++        loaded_this_tick = 1;
+     }
+ #endif
+     pump_bank();
+@@ -645,7 +768,6 @@
+
+ #if HAS_AUDIO
+ static int unfit[256], n_unfit;
+-void cf2_sfx_ram_clear(void);
+ static void ram_cache(const int *sids, int n);
+ static int cmp_pak(const void *a, const void *b) {
+     uint32_t x = info[*(const int *)a].pak_off, y = info[*(const int *)b].pak_off;
+@@ -656,7 +778,6 @@
+ int audio_warm_sounds(V sids, int extra) {
+     if (sids.tag != V_OBJ) return 0;
+     if (!extra) {
+-        cf2_sfx_ram_clear();
+         /* pop every unpinned silent sample on top of the stack so the match set gets their room */
+         while (n_order) {
+             int top = order[n_order - 1];
+@@ -701,62 +822,57 @@
+     return loaded;
+ }
+
+-/* The set's sounds that did not fit in SPU2 memory, read into EE RAM in one pass over sfx.pak (the engine's pack
+-   reader serves them from there): a sound first heard mid-match cost a ~200 ms disc seek from the ISO. */
+-void cf2_sfx_ram_clear(void);
+-int cf2_sfx_ram_add(unsigned long off, unsigned long size, uint8_t *data);
+-void cf2_cd_lock(void);
+-void cf2_cd_unlock(void);
++/* Keep the overflow from the phase's sound bank in the engine's bounded EE cache. */
+ #define RAM_BUDGET (900u << 10)
+ static void ram_cache(const int *sids, int n) {
+-    if (!has_pak) return;
+-    char path[160];
+-    snprintf(path, sizeof path, "%saudio/sfx.pak", base_dir);
+-    FILE *f = NULL;
++    if (!has_pak || !n) return;
++    int pack = open_sfx_pack();
++    if (pack < 0) return;
+     uint32_t used = 0, t0 = cf2_now_ms();
+-    int k = 0;
++    int count = 0;
+     for (int i = 0; i < n; i++) {
+         int sid = sids[i];
+-        uint32_t sz = info[sid].pak_size;
+-        if (cache[sid] || !sz || used + sz > RAM_BUDGET) continue;
+-        if (!f && !(f = fopen(path, "rb"))) return;
+-        uint8_t *d = malloc(sz);
+-        if (!d) break;
+-        cf2_cd_lock();
+-        int ok = fseek(f, (long)info[sid].pak_off, SEEK_SET) == 0 && fread(d, 1, sz, f) == sz;
+-        cf2_cd_unlock();
+-        if (!ok || !cf2_sfx_ram_add(info[sid].pak_off, sz, d)) { free(d); break; }
+-        used += sz;
+-        k++;
+-    }
+-    if (f) fclose(f);
+-    printf("CF2_SFXRAM n=%d KB=%u ms=%u\n", k, (unsigned)(used >> 10), (unsigned)(cf2_now_ms() - t0));
+-}
+-
+-void audio_disk_quiet(void) {}
+-
+-/* The level's music intro (the game's startMusic(levelID): "intro N" then "loop N"), read into RAM while the match
+-   loads so the stream opens without a disc read at "FIGHT!". The loop follows while the intro plays. */
++        uint32_t size = info[sid].pak_size;
++        if (cache[sid] || !size || size > RAM_BUDGET - used) continue;
++        if (n_order == sizeof(order) / sizeof(order[0])) break;
++        int result;
++        AthenaSfx *sample = cache_packed_sample(pack, sid, &result);
++        if (sample && keep_sample(sid, sample, 0)) {
++            used += size;
++            count++;
++        }
++    }
++    cf2_tour_log("CF2_SFXRAM n=%d KB=%u ms=%u\n", count, (unsigned)(used >> 10), (unsigned)(cf2_now_ms() - t0));
++}
++
++void audio_disk_quiet(void) {
++    if (sfx_pack >= 0 && sfx_pack_session == iopman_reset_count())
++        close(sfx_pack);
++    sfx_pack = -1;
++}
++
+ void audio_warm_music(const char *set_name) {
++    clear_prepared_tracks();
+     if (strncmp(set_name, "lv", 2)) return;
+     char key[16];
+     snprintf(key, sizeof key, "%d", atoi(set_name + 2));
+-    for (int i = 0; i < n_tracks; i++)
+-        if (tracks[i].intro && !strcmp(tracks[i].key, key) && info[tracks[i].sid].ima) {
++    for (int i = 0; i < n_tracks; i++) {
++        if (!tracks[i].intro || strcmp(tracks[i].key, key)) continue;
++        int sid = tracks[i].sid;
++        int sids[] = {sid, next_track[sid]};
++        uint32_t t0 = cf2_now_ms();
++        for (int index = 0; index < 2 && sids[index]; index++) {
+             char path[160];
+-            snprintf(path, sizeof path, "%saudio/m%d.ima", base_dir, tracks[i].sid);
+-            uint32_t t0 = cf2_now_ms();
+-            int r = cf2_ima_prefetch_step(path, 1u << 30), r2 = 0;
+-            int nx = next_track[tracks[i].sid];
+-            if (nx && info[nx].ima && free_memory_kb() > 3072) {
+-                char lp[160];
+-                snprintf(lp, sizeof lp, "%saudio/m%d.ima", base_dir, nx);
+-                r2 = cf2_ima_prefetch_step(lp, 1u << 30);
+-            }
+-            printf("CF2_WARMMUSIC %s r=%d loop=%d ms=%u\n", path, r, r2, (unsigned)(cf2_now_ms() - t0));
+-            return;
+-        }
+-}   /* loads are synchronous: nothing reads the disc in the background */
++            track_path(sids[index], path, sizeof path);
++            prepared_tracks[index] = athena_sound_stream_preload(path, NULL);
++            prepared_sids[index] = sids[index];
++        }
++        cf2_tour_log("CF2_WARMMUSIC sid=%d intro=%d loop=%d ms=%u\n", sid,
++            prepared_tracks[0] != NULL, prepared_tracks[1] != NULL, (unsigned)(cf2_now_ms() - t0));
++        return;
++    }
++}
++
+ #endif
+
+ void audio_stats(char *out, size_t cap) {
+diff --git a/native/app/cf2_main.c b/native/app/cf2_main.c
+--- a/native/app/cf2_main.c
++++ b/native/app/cf2_main.c
+@@ -4,17 +4,24 @@
+  * 66 ms when behind), the DualShock 2 mapped to the keys and mouse the game reads, CF2_PERF lines.
+  * A tour (assets/cf2_tour.txt, tests/tour/*.txt) drives the same scripted runs as tests/tour_plan.js + flow_plan.js.
+  */
++#include <debug.h>
+ #include <kernel.h>
+ #include <libpad.h>
+ #include <math.h>
++#include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+
+ #include <athena.h>
++#include <athena/disc_io.h>
+ #include <athena/gamepad.h>
+ #include <athena/graphics.h>
++#include <athena/graphics/sync.h>
++#include <athena/graphics/texture_manager.h>
++#include <athena/memory.h>
++#include <athena/sound.h>
+ #include <athena/screen.h>
+
+ #include "audio.h"
+@@ -30,8 +37,6 @@
+ void input_init(void);
+ extern float player_clock;
+ extern int cursor_hidden;
+-extern void cf2_set_async_flip(int on);
+-extern void cf2_flip_wait(void);
+ uint32_t athena_system_get_free_memory_native(void);
+
+ static const char *BASE = "assets/";
+@@ -49,6 +54,21 @@
+ static Step plan[256];
+ static int n_plan, plan_idx, hold;
+ static int have_tour;
++static FILE *tour_log;
++
++void cf2_tour_log(const char *format, ...) {
++    va_list args;
++    va_start(args, format);
++    vprintf(format, args);
++    va_end(args);
++    if (tour_log) {
++        va_start(args, format);
++        vfprintf(tour_log, format, args);
++        va_end(args);
++        fflush(tour_log);
++    }
++}
++
+ int cf2_diag;   /* periodic CF2_PERF/AUDIO/PAGES and CF2_SLOWSND lines: test runs (cf2_tour.txt) only */
+ static struct { int pads[2]; float mx, my; int click, release; } inj;
+
+@@ -96,6 +116,8 @@
+ /* profile of the match ticks (CF2_SUMMARY) */
+ static struct { double ms; int n; double max; int on; } cum;
+ static int done_flag;
++#define TOUR_TICK_BUCKETS 256
++static unsigned tick_ms_histogram[TOUR_TICK_BUCKETS];
+
+ /* returns the max ticks for this frame (12 to fast-forward), or -1 for no change */
+ static int tour_frame(void) {
+@@ -105,8 +127,8 @@
+         Step *p = &plan[plan_idx++];
+         switch (p->op) {
+         case P_VIEW:
+-            printf("CF2_VIEW %s\n", p->name);
+-            printf("CF2_TOUR_STAT {\"view\":\"%s\",\"tick\":%d,\"frame\":%d,\"free\":%u,\"pages\":%u}\n", p->name, t,
++            cf2_tour_log("CF2_VIEW %s\n", p->name);
++            cf2_tour_log("CF2_TOUR_STAT {\"view\":\"%s\",\"tick\":%d,\"frame\":%d,\"free\":%u,\"pages\":%u}\n", p->name, t,
+                    CL(player.root)->fr, (unsigned)athena_system_get_free_memory_native(), (unsigned)pages_resident());
+             hold = 100;
+             break;
+@@ -120,11 +142,25 @@
+             inj.pads[1] = 0;
+             break;
+         }
+-        case P_PROFRESET: cum.on = 1; cum.ms = cum.max = 0; cum.n = 0; break;
++        case P_PROFRESET:
++            cum.on = 1;
++            cum.ms = cum.max = 0;
++            cum.n = 0;
++            memset(tick_ms_histogram, 0, sizeof tick_ms_histogram);
++            break;
+         case P_DONE:
+             rt_gc();
+-            if (cum.n) printf("CF2_SUMMARY {\"ticks\":%d,\"avgTickMs\":%.2f,\"maxTickMs\":%.1f}\n", cum.n, cum.ms / cum.n, cum.max);
+-            printf("CF2_DONE\n");
++            if (cum.n) cf2_tour_log("CF2_SUMMARY {\"ticks\":%d,\"avgTickMs\":%.2f,\"maxTickMs\":%.1f}\n", cum.n, cum.ms / cum.n, cum.max);
++            if (cum.n) {
++                unsigned last = cum.max < TOUR_TICK_BUCKETS ? (unsigned)cum.max : TOUR_TICK_BUCKETS - 1;
++                char histogram[3072];
++                size_t count = 0;
++                for (unsigned bucket = 0; bucket <= last; bucket++)
++                    count += snprintf(histogram + count, sizeof histogram - count,
++                        "%s%u", bucket ? "," : "", tick_ms_histogram[bucket]);
++                cf2_tour_log("CF2_TICK_HIST [%s]\n", histogram);
++            }
++            cf2_tour_log("CF2_DONE\n");
+             done_flag = 1;
+             break;
+         }
+@@ -218,6 +254,7 @@
+     (void)argv;
+     uint32_t t0 = cf2_now_ms();
+     graphics_service_init();
++    athena_disc_io_set_enabled(true);
+     AthenaScreenMode mode;
+     if (athena_screen_get_mode(&mode) == ATHENA_SCREEN_OK && mode.psm != GS_PSM_CT32) {
+         mode.psm = GS_PSM_CT32;
+@@ -238,16 +275,17 @@
+     js_R = vobj(root);
+     have_tour = load_tour();
+     cf2_diag = have_tour;
++    if (have_tour && !athena_disc_io_path(BASE))
++        tour_log = fopen("zone3.log", "w");
+     printf("CF2_BOOT ready %ums native tour=%d\n", (unsigned)(cf2_now_ms() - t0), have_tour);
+     player_clock = 0;
+     start_root();
+     init_buttons();
+
+     graphicWaitVblankStart();
+-    cf2_set_async_flip(1);
++    athena_screen_set_flip_mode(ATHENA_SCREEN_FLIP_VBLANK_ASYNC);
+     float acc = 0;
+     size_t gc_next = rt_heap_bytes() + (2u << 20);
+-    rt_reserve_refill();
+     uint32_t last = cf2_now_ms(), last_draw = 0;
+     struct { uint32_t t0; int ticks, frames; double tick_ms, render_ms, flip_ms; } perf = {last, 0, 0, 0, 0, 0};
+     for (;;) {
+@@ -263,7 +301,7 @@
+         }
+         /* background sound loading starts once pad 1 negotiated (or after ~4 s without one): loads during padman's
+            negotiation crashed the ISO in SIF RPC (main.js) */
+-        if (!audio_preloaded && (athena_gamepad_core_connected(0) || ++boot_frames > 240)) {
++        if (!audio_preloaded && (++boot_frames > 240 || athena_gamepad_core_port_ready(0))) {
+             audio_preloaded = 1;
+             printf("CF2_AUDIO preload after %d frames\n", boot_frames);
+             audio_preload_boot();
+@@ -277,21 +315,22 @@
+             save_update();
+             init_buttons();
+             if (cursor_on && (moved || player.frame_count % 6 == 0)) update_hover();
+-            if (rt_heap_bytes() > gc_next || rt_gc_requested) {
++            if (rt_heap_bytes() > gc_next) {
+                 rt_gc();
+-                rt_gc_requested = 0;
+-                rt_reserve_refill();
+-                /* growth allowance: half the heap + 512 KB, but never more than half the free EE memory */
+-                uint32_t room = athena_system_get_free_memory_native() / 2, grow = (rt_heap_bytes() >> 1) + (512u << 10);
+-                gc_next = rt_heap_bytes() + (grow < room ? grow : (room > (256u << 10) ? room : (256u << 10)));
++                gc_next = rt_heap_bytes() + (rt_heap_bytes() >> 1) + (512u << 10);
+             }
+             acc -= STEP;
+             steps++;
+             perf.ticks++;
+             double dt = cf2_now_ms() - ts;
+             perf.tick_ms += dt;
+-            if (cum.on) { cum.ms += dt; cum.n++; if (dt > cum.max) cum.max = dt; }
+-            if (cum.on && dt > 60) printf("CF2_SPIKE tick=%d ms=%.1f\n", player.frame_count, dt);
++            if (cum.on) {
++                cum.ms += dt;
++                cum.n++;
++                if (dt > cum.max) cum.max = dt;
++                tick_ms_histogram[dt < TOUR_TICK_BUCKETS ? (unsigned)dt : TOUR_TICK_BUCKETS - 1]++;
++            }
++            if (cum.on && dt > 60) cf2_tour_log("CF2_SPIKE tick=%d ms=%.1f\n", player.frame_count, dt);
+         }
+         if (done_flag) break;
+         if (acc > 2 * STEP) acc = 2 * STEP;
+@@ -299,7 +338,7 @@
+         if (steps > 0 && acc + (float)(t1 - last) >= STEP && t1 - last_draw < MIN_FRAME_MS) continue;
+         uint32_t rs = cf2_now_ms();
+         last_draw = rs;
+-        cf2_flip_wait();
++        athena_screen_wait_present();
+         clear_bg();
+         render_stage(clear_bg);
+         draw_cursor();
+@@ -312,7 +351,7 @@
+         if (now - perf.t0 >= 2000 && cf2_diag) {
+             double sec = (now - perf.t0) / 1000.0;
+             int n = perf.ticks ? perf.ticks : 1, m = perf.frames ? perf.frames : 1;
+-            printf("CF2_PERF {\"tps\":%.1f,\"fps\":%.1f,\"tickMs\":%.1f,\"renderMs\":%.1f,\"flipMs\":%.1f,\"frame\":%d,\"heapKB\":%u,"
++            cf2_tour_log("CF2_PERF {\"tps\":%.1f,\"fps\":%.1f,\"tickMs\":%.1f,\"renderMs\":%.1f,\"flipMs\":%.1f,\"frame\":%d,\"heapKB\":%u,"
+                    "\"pageLoads\":%u,\"packedKB\":%u,\"freeKB\":%u}\n",
+                    perf.ticks / sec, perf.frames / sec, perf.tick_ms / n, perf.render_ms / m, perf.flip_ms / m, CL(root)->fr,
+                    (unsigned)(rt_heap_bytes() >> 10), (unsigned)page_load_count(), (unsigned)packed_kb(),
+@@ -323,8 +362,16 @@
+                 page_stats(&pu, &pm, &ps, &pr);
+                 char ast[320];
+                 audio_stats(ast, sizeof ast);
+-                printf("CF2_AUDIO %s\n", ast);
+-                printf("CF2_PAGES used=%u miss=%u slots=%u retry=%u resident=%u\n", (unsigned)pu, (unsigned)pm, (unsigned)ps, (unsigned)pr,
++                cf2_tour_log("CF2_AUDIO %s\n", ast);
++                AthenaVramStats vram;
++                AthenaDiscIoStats disc;
++                texture_manager_stats_read(&vram);
++                athena_disc_io_stats(&disc);
++                cf2_tour_log("CF2_RUNTIME {\"allocationFailures\":%u,\"uploadedLastFrame\":%u,\"evictions\":%llu,"
++                       "\"residentTextures\":%u,\"discAcquisitions\":%u,\"discWaitTicks\":%llu}\n",
++                       (unsigned)get_allocation_failures(), vram.uploaded_bytes_last_frame, vram.evictions,
++                       vram.resident_textures, disc.acquisitions, disc.wait_ticks);
++                cf2_tour_log("CF2_PAGES used=%u miss=%u slots=%u retry=%u resident=%u\n", (unsigned)pu, (unsigned)pm, (unsigned)ps, (unsigned)pr,
+                        (unsigned)pages_resident());
+             }
+         }
+@@ -334,6 +381,25 @@
+             perf.tick_ms = perf.render_ms = perf.flip_ms = 0;
+         }
+     }
++    if (done_flag) {
++        bool saved = false;
++        if (tour_log) {
++            saved = !ferror(tour_log);
++            saved = fclose(tour_log) == 0 && saved;
++            tour_log = NULL;
++        }
++        unsigned cutoff = (cum.n * 95 + 99) / 100;
++        unsigned p95 = 0, accumulated = tick_ms_histogram[0];
++        while (accumulated < cutoff && p95 + 1 < TOUR_TICK_BUCKETS)
++            accumulated += tick_ms_histogram[++p95];
++        athena_screen_wait_present();
++        graphics_wait_idle();
++        init_scr();
++        scr_printf("ATHENAENV / ROTEIRO CONCLUIDO\n\n");
++        scr_printf("%d TICKS / MEDIA %.2f MS / P95 %s%u MS / PICO %.1f MS\n",
++            cum.n, cum.n ? cum.ms / cum.n : 0, p95 == TOUR_TICK_BUCKETS - 1 ? ">=" : "", p95, cum.max);
++        scr_printf("\n%s\n", saved ? "RELATORIO SALVO EM zone3.log" : "RELATORIO EM TELA");
++    }
+     SleepThread();
+     return 0;
+ }
+diff --git a/native/app/pages.c b/native/app/pages.c
+--- a/native/app/pages.c
++++ b/native/app/pages.c
+@@ -16,6 +16,8 @@
+    buffers and the runtime's small blocks fragmented each other until a page no longer fit with 12 MB free. */
+ #define PAGE_BYTES 262144u
+ #define PAGE_SLOTS 40
++#ifdef CF2_HOST
++#define cf2_tour_log printf
+ static uint8_t *slot_base;
+ static uint8_t slot_used[PAGE_SLOTS];
+
+@@ -36,7 +38,6 @@
+     else free(p);
+ }
+
+-#ifdef CF2_HOST
+ static uint32_t free_memory(void) { return 1u << 30; }
+ static void cd_lock(void) {}
+ static void cd_unlock(void) {}
+@@ -49,40 +50,11 @@
+ static void image_free(AthenaImage *im) { free(im); }
+ #else
+ #include <athena/graphics.h>
++void cf2_tour_log(const char *format, ...);
+ uint32_t athena_system_get_free_memory_native(void);
+-void cf2_cd_lock(void);
+-void cf2_cd_unlock(void);
+ static uint32_t free_memory(void) { return athena_system_get_free_memory_native(); }
+-static void cd_lock(void) { cf2_cd_lock(); }
+-static void cd_unlock(void) { cf2_cd_unlock(); }
+-/* The surface is ours (athena_image_wrap): its pixels may be a pool slot the engine must never free(). */
+-static AthenaImage *image_from(uint32_t w, uint32_t h, int bpp, uint8_t *px, uint8_t *clut, uint32_t clut_size) {
+-    (void)clut_size;
+-    GSSURFACE *sf = malloc(sizeof *sf);
+-    if (!sf || graphics_surface_init(sf) < 0) { free(sf); px_free(px); free(clut); return NULL; }
+-    sf->Width = w;
+-    sf->Height = h;
+-    sf->Filter = GS_FILTER_LINEAR;
+-    sf->PSM = bpp == 4 ? GS_PSM_T4 : GS_PSM_T8;
+-    sf->ClutPSM = GS_PSM_CT32;
+-    sf->ClutStorageMode = GS_CLUT_STORAGE_CSM1;
+-    sf->Mem = (uint32_t *)px;
+-    sf->Clut = (uint32_t *)clut;
+-    sf->Delayed = true;   /* like new Image(): uploaded by the texture manager when drawn */
+-    AthenaImage *im = athena_image_wrap(sf, true);
+-    if (!im) { free(sf); px_free(px); free(clut); return NULL; }
+-    im->status = ATHENA_IMAGE_STATUS_DECODED;
+-    return im;
+-}
+-static void image_free(AthenaImage *im) {
+-    GSSURFACE *sf = im->surface;
+-    athena_image_destroy(im);   /* not the owner: leaves the surface */
+-    if (!sf) return;
+-    graphics_surface_release(sf);
+-    px_free(sf->Mem);
+-    free(sf->Clut);
+-    free(sf);
+-}
++static AthenaImagePool *page_pool;
++static void image_free(AthenaImage *im) { athena_image_destroy(im); }
+ #endif
+
+ const float view_m[6] = {0.8f, 0, 0, 448.0f / 600.0f, 0, 0};
+@@ -96,13 +68,12 @@
+ #define PAGE_CAP 26
+ #define PAGE_MAX 56   /* full pages are also bounded by PAGE_SLOTS */
+ #define PAGE_IDLE 45
+-#define PAGE_FREE_FLOOR (8u * 1048576u)
+-#define PACKED_FREE_FLOOR (3u * 1048576u)   /* C build: no QuickJS heap to keep room for */
+ #define PACKED_BUDGET (3072u * 1024u)
+ static uint32_t page_max = PAGE_MAX, page_fail_frame;
+ PageIO pio;
+
+ /* ---------- pages.pak ---------- */
++#ifdef CF2_HOST
+ static FILE *pak;
+ static uint32_t *pak_idx, pak_n;
+
+@@ -137,6 +108,29 @@
+     return NULL;
+ }
+
++#else
++static AthenaPageArchive *pak;
++
++static uint8_t *pak_read(uint32_t p, uint32_t *size) {
++    char path[256];
++    snprintf(path, sizeof path, "%spages.pak", base_dir);
++    for (int attempt = 0; attempt < 2; attempt++) {
++        if (!pak && !(pak = athena_page_archive_open(path, NULL))) return NULL;
++        void *bytes;
++        size_t length;
++        AthenaPageResult r = athena_page_archive_read(pak, p, &bytes, &length);
++        if (r == ATHENA_PAGE_OK) {
++            *size = length;
++            return bytes;
++        }
++        if (r != ATHENA_PAGE_IO) return NULL;
++        athena_page_archive_close(pak);
++        pak = NULL;
++    }
++    return NULL;
++}
++#endif
++
+ /* ---------- packed LRU (insertion order = age; a hit moves to the end) ---------- */
+ typedef struct { uint32_t page; uint8_t *b; uint32_t n; } Packed;
+ static Packed *packed;
+@@ -170,8 +164,11 @@
+     pio.disc_ms += cf2_now_ms() - t0;
+     if (!b) return NULL;
+     if (n_packed == cap_packed) {
+-        cap_packed = cap_packed ? cap_packed * 2 : 128;
+-        packed = realloc(packed, sizeof(Packed) * cap_packed);
++        uint32_t capacity = cap_packed ? cap_packed * 2 : 128;
++        Packed *entries = realloc(packed, sizeof(Packed) * capacity);
++        if (!entries) { free(b); return NULL; }
++        cap_packed = capacity;
++        packed = entries;
+     }
+     packed[n_packed++] = (Packed){p, b, n};
+     packed_total += n;
+@@ -181,21 +178,6 @@
+     }
+     *size = n;
+     return packed[n_packed - 1].b;
+-}
+-
+-static void packed_trim(void) {
+-    while (n_packed && free_memory() < PACKED_FREE_FLOOR) {
+-        pio.trim++;
+-        pio.trim_kb += packed[0].n >> 10;
+-        packed_drop(0);
+-    }
+-}
+-
+-static int packed_flush(void);
+-/* rt.c out-of-memory relief: the packed page cache is only a cache (pages are read again from the disc) */
+-size_t rt_low_memory_hook(void) {
+-    size_t t = packed_total;
+-    return packed_flush() ? (t ? t : 1) : 0;
+ }
+
+ static int packed_flush(void) {
+@@ -206,6 +188,7 @@
+     return 1;
+ }
+
++#ifdef CF2_HOST
+ /* LZ4 block decoder (FlashStage.unpack) */
+ static int lz4_unpack(const uint8_t *ip, uint32_t len, uint8_t *dst, uint32_t dsize) {
+     const uint8_t *iend = ip + len;
+@@ -244,14 +227,7 @@
+     uint8_t *px = raw == PAGE_BYTES ? slot_alloc() : memalign(128, (raw + 15) & ~15u);
+     uint8_t *cl = memalign(128, (clut + 15) & ~15u);
+     if (!px || !cl) {
+-#ifndef CF2_HOST
+-        /* a full pool is the normal case (the caller evicts the least recently drawn page); anything else is real */
+-        if (raw != PAGE_BYTES || cl == NULL) {
+-            struct mallinfo mi = mallinfo();
+-            printf("CF2_IMGFAIL memalign raw=%u free=%u sbrk=%p arena=%u freeblks=%u\n", (unsigned)raw, (unsigned)free_memory(), sbrk(0),
+-                   (unsigned)mi.arena, (unsigned)mi.fordblks);
+-        }
+-#endif
++
+         if (px) px_free(px);
+         free(cl);
+         return -1;
+@@ -267,6 +243,20 @@
+     return 1;
+ }
+
++#else
++static int image_from_packed(uint32_t page, AthenaImage **out) {
++    uint32_t size;
++    const void *data = packed_read(page, &size);
++    if (!data) return 0;
++    uint32_t start = cf2_now_ms();
++    AthenaPageResult result = athena_image_pool_decode_page(page_pool, data, size, out);
++    pio.unpack_ms += cf2_now_ms() - start;
++    if (result != ATHENA_PAGE_OK) return result == ATHENA_PAGE_MEMORY ? -1 : 0;
++    (*out)->surface->Filter = GS_FILTER_LINEAR;
++    return 1;
++}
++#endif
++
+ static void drop_page(uint32_t p) {
+     fs_page_img[p] = NULL;
+     image_free(images[p]);
+@@ -279,7 +269,7 @@
+     if (wait > 240) wait = 240;
+     page_backoff[p] = wait;
+     page_retry[p] = render_frame + wait;
+-    if (page_fails++ < 20) printf("CF2_PAGEFAIL %s %s retry+%u\n", page_names[p], why, (unsigned)wait);
++    if (page_fails++ < 20) cf2_tour_log("CF2_PAGEFAIL %s %s retry+%u\n", page_names[p], why, (unsigned)wait);
+     return NULL;
+ }
+
+@@ -376,7 +366,6 @@
+             for (uint32_t i = 1; i < nw; i++)
+                 for (uint32_t j = i; j > 0 && want[j - 1] > want[j]; j--) { int32_t t = want[j]; want[j] = want[j - 1]; want[j - 1] = t; }
+             for (uint32_t i = 0; i < nw; i++) {
+-                if (free_memory() < PACKED_FREE_FLOOR + 1048576) break;
+                 uint32_t sz;
+                 if (packed_find((uint32_t)want[i]) < 0 && packed_read((uint32_t)want[i], &sz)) pages++;
+             }
+@@ -386,7 +375,7 @@
+         V extra = rt_get(set, rt_atomz("extra"));
+         if (extra.tag == V_OBJ) sounds += audio_warm_sounds(extra, 1);
+         audio_warm_music(g->s);
+-        printf("CF2_WARM %s pages=%d sfx=%d ms=%u packedKB=%u free=%u\n", g->s, pages, sounds, (unsigned)(cf2_now_ms() - t0),
++        cf2_tour_log("CF2_WARM %s pages=%d sfx=%d ms=%u packedKB=%u free=%u\n", g->s, pages, sounds, (unsigned)(cf2_now_ms() - t0),
+                (unsigned)(packed_total >> 10), (unsigned)free_memory());
+     }
+ }
+@@ -421,24 +410,14 @@
+
+ static void cap_pages(void) {
+     uint32_t loaded = pages_loaded;
+-    if (loaded <= PAGE_CAP) {
+-        if (packed_total && (render_frame & 7) == 0 && free_memory() < PACKED_FREE_FLOOR) packed_trim();
+-        return;
+-    }
+-    uint32_t fr = free_memory();
+-    if (loaded <= page_max) {
+-        if (fr < PACKED_FREE_FLOOR && packed_total) packed_trim();
+-        return;
+-    }
++    if (loaded <= page_max) return;
+     uint32_t order[FS_MAX_PAGES], no = 0;
+     for (uint32_t p = 0; p < n_pages; p++) if (images[p] && !page_used[p]) order[no++] = p;
+     for (uint32_t i = 1; i < no; i++)
+         for (uint32_t j = i; j > 0 && page_last[order[j - 1]] > page_last[order[j]]; j--) { uint32_t t = order[j]; order[j] = order[j - 1]; order[j - 1] = t; }
+     for (uint32_t i = 0; i < no && loaded > PAGE_CAP && loaded > page_max; i++, loaded--) {
+         drop_page(order[i]);
+-        fr = free_memory();
+-    }
+-    if (fr < PACKED_FREE_FLOOR && packed_total) packed_trim();
++    }
+ }
+
+ int evict_pages(uint32_t idle) {
+@@ -458,7 +437,7 @@
+         quads = fs_core_render(root, &m);
+     }
+     for (uint32_t p = 0; p < n_pages; p++) if (page_used[p]) page_last[p] = render_frame;
+-    if ((render_frame & 15) == 0 && free_memory() < PAGE_FREE_FLOOR + 1048576) evict_pages(PAGE_IDLE);
++    if ((render_frame & 63) == 0) evict_pages(PAGE_IDLE);
+     if (page_max < PAGE_MAX && render_frame - page_fail_frame > 300 && (render_frame & 63) == 0) page_max++;
+     cap_pages();
+     return quads;
+@@ -472,7 +451,13 @@
+         *miss += page_missing[p] != 0;
+         *retry += page_retry[p] > render_frame;
+     }
++#ifdef CF2_HOST
+     for (int i = 0; i < PAGE_SLOTS; i++) *slots += slot_used[i];
++#else
++    AthenaImagePoolStats pool;
++    athena_image_pool_stats(page_pool, &pool);
++    *slots = pool.used;
++#endif
+ }
+ uint32_t packed_kb(void) { return packed_total >> 10; }
+ uint32_t pages_resident(void) { return pages_loaded; }
+@@ -480,6 +465,10 @@
+ /* pages.txt: one page name per line (lib.pages) */
+ int pages_init(const char *base) {
+     base_dir = base;
++#ifndef CF2_HOST
++    page_pool = athena_image_pool_create(PAGE_SLOTS, PAGE_BYTES);
++    if (!page_pool) return 0;
++#endif
+     char path[256];
+     snprintf(path, sizeof path, "%spages.txt", base);
+     size_t len;
+diff --git a/native/flashstage/module.json b/native/flashstage/module.json
+--- a/native/flashstage/module.json
++++ b/native/flashstage/module.json
+@@ -13,7 +13,8 @@
+   "dependencies": {
+     "modules": [
+       "graphics",
+-      "image"
++      "image",
++      "profiler"
+     ],
+     "iop": [],
+     "ee_libs": []
+diff --git a/native/flashstage/native/fs_core.c b/native/flashstage/native/fs_core.c
+--- a/native/flashstage/native/fs_core.c
++++ b/native/flashstage/native/fs_core.c
+@@ -38,17 +38,16 @@
+ #ifdef CF2_HOST
+ static inline uint32_t fs_cycles(void) { return 0; }   /* host build of the native app (tests) */
+ #else
+-static inline uint32_t fs_cycles(void) { uint32_t v; __asm__ volatile("mfc0 %0, $9" : "=r"(v)); return v; }
++#include <athena/profiler.h>
++#define fs_cycles athena_profiler_ticks
+ #endif
+ uint32_t rs_batches, rs_render_cyc, rs_submit_cyc, rs_frames, rs_brk_page, rs_brk_add, rs_brk_full;
+ static int scissor_x0 = 0, scissor_y0 = 0, scissor_x1 = 639, scissor_y1 = 447;
+ static int blend_state;
+
+
+-/* Batch mode 2: additive flat-colour pass (draw_char), drawn with the engine's texture function set to HIGHLIGHT2
+- * (engine patch in tools/build_runtime.py). */
++/* Batch mode 2: additive flat-colour pass (draw_char). */
+ #define FS_PASS_FLAT 2
+-extern int athena_tex_function;
+
+ static void flush(void) {
+     if (batch_count && batch_image) {
+@@ -57,12 +56,15 @@
+             set_screen_param(ALPHA_BLEND_EQUATION, want ? GS_ALPHA_BLEND_ADD : GS_ALPHA_BLEND_NORMAL);
+             blend_state = want;
+         }
+-        if (batch_add == FS_PASS_FLAT) athena_tex_function = COLOR_HIGHLIGHT2;
+         uint32_t c0 = fs_cycles();
++#ifdef CF2_HOST
+         athena_image_draw_triangles(batch_image, batch, batch_count * 2);
++#else
++        athena_image_draw_triangles_ex(batch_image, batch, batch_count * 2,
++            batch_add == FS_PASS_FLAT ? COLOR_HIGHLIGHT2 : COLOR_MODULATE);
++#endif
+         rs_submit_cyc += fs_cycles() - c0;
+         rs_batches++;
+-        athena_tex_function = COLOR_MODULATE;
+     }
+     batch_count = 0;
+ }
+diff --git a/native/flashstage/quickjs/ath_flashstage.c b/native/flashstage/quickjs/ath_flashstage.c
+--- a/native/flashstage/quickjs/ath_flashstage.c
++++ b/native/flashstage/quickjs/ath_flashstage.c
+@@ -66,16 +66,16 @@
+
+ /* Vblank-presented flip (engine patch in tools/build_runtime.py): asyncFlip(on) switches Screen.flip to it,
+  * flipWait() blocks until the last flipped frame is on screen, so the next frame can draw into the other buffer. */
+-extern void cf2_set_async_flip(int on);
+-extern void cf2_flip_wait(void);
++#include <athena/screen.h>
+
+ static JSValue fs_async_flip(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+-    cf2_set_async_flip(argc > 0 && JS_ToBool(ctx, argv[0]));
++    athena_screen_set_flip_mode(argc > 0 && JS_ToBool(ctx, argv[0])
++        ? ATHENA_SCREEN_FLIP_VBLANK_ASYNC : ATHENA_SCREEN_FLIP_SYNC);
+     return JS_UNDEFINED;
+ }
+
+ static JSValue fs_flip_wait(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+-    cf2_flip_wait();
++    athena_screen_wait_present();
+     return JS_UNDEFINED;
+ }
+
+diff --git a/tools/build_runtime.py b/tools/build_runtime.py
+--- a/tools/build_runtime.py
++++ b/tools/build_runtime.py
+@@ -21,37 +21,7 @@
+   ('src/runtime/quickjs/ath_env.c',
+    '    JSRuntime *rt = JS_NewRuntime(); \n',
+    '    extern const JSMallocFunctions cf2_malloc_funcs;\n    JSRuntime *rt = JS_NewRuntime2(&cf2_malloc_funcs, NULL);\n'),
+-  ('src/modules/graphics/native/graphics.c',
+-   '\tgsGlobal->DoubleBuffering = double_buffering;\n\tgsGlobal->Dithering = GS_SETTING_OFF;\n',
+-   '\tgsGlobal->DoubleBuffering = double_buffering;\n\t/* 16-bit framebuffers need the GS dither (DTHE + DIMX, written by init_screen); 24/32-bit never use it. */\n\tgsGlobal->Dithering = (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S) ? GS_SETTING_ON : GS_SETTING_OFF;\n'),
+ ]
+-# Presented flip (FlashStage.asyncFlip): the double-buffered vsync flip waits for the vblank before swapping (~9 ms
+-# a frame at ~10 fps, all of it lost game time). Instead the vblank interrupt swaps the display buffer and flip()
+-# returns; drawing the next frame first waits for that swap (cf2_flip_wait), after the next ticks ran meanwhile.
+-ASYNC_FLIP_DECL = (
+-    'static int vsync_handler(int cause)\n{\n   (void)cause;\n   vblank_count++;\n',
+-    'volatile int cf2_flip_pending = -1;\nint cf2_async_flip = 0;\n\n'
+-    'static int vsync_handler(int cause)\n{\n   (void)cause;\n'
+-    '   if (cf2_flip_pending >= 0) {\n'
+-    '      GS_SET_DISPFB2(cf2_flip_pending, gsGlobal->Width / 64, gsGlobal->PSM, 0, 0);\n'
+-    '      cf2_flip_pending = -1;\n   }\n'
+-    '   vblank_count++;\n')
+-ASYNC_FLIP_FUNC = (
+-    '//////////////////////////////////////////////////////////////////////////////////////////////\n\nstatic void switchFlipScreenFunction()\n{\n',
+-    # Blocks on the vblank semaphore (signalled after the swap in the same handler) instead of spinning.
+-    'void cf2_flip_wait(void)\n{\n   while (cf2_flip_pending >= 0)\n      graphicWaitVblankStart();\n}\n\n'
+-    'static void flipScreenDoubleBufferingAsync()\n{\n'
+-    '\tdmaKit_wait(DMA_CHANNEL_GIF, 0);\n\tdmaKit_wait(DMA_CHANNEL_VIF1, 0);\n\tset_finish();\n\towl_flush_packet();\n'
+-    '\tgraphics_finish_wait();\n\tgraphics_frame_finished();\n'
+-    '\tif (gsGlobal->FirstFrame) {\n\t\tgsGlobal->FirstFrame = GS_SETTING_OFF;\n\t\tsetactive(gsGlobal);\n'
+-    '\t\ttexture_manager_nextFrame(gsGlobal);\n\t\treturn;\n\t}\n'
+-    '\tcf2_flip_wait();\n'
+-    '\tcf2_flip_pending = gsGlobal->ScreenBuffer[gsGlobal->ActiveBuffer & 1] / 8192;\n'
+-    '\tgsGlobal->ActiveBuffer ^= 1;\n\tsetactive(gsGlobal);\n\ttexture_manager_nextFrame(gsGlobal);\n}\n\n'
+-    'void cf2_set_async_flip(int on)\n{\n\tcf2_flip_wait();\n\tcf2_async_flip = on;\n\tswitchFlipScreenFunction();\n}\n\n'
+-    '//////////////////////////////////////////////////////////////////////////////////////////////\n\nstatic void switchFlipScreenFunction()\n{\n'
+-    '\tif (cf2_async_flip && vsync && gsGlobal->DoubleBuffering == GS_SETTING_ON) {\n'
+-    '\t\tflipScreen = flipScreenDoubleBufferingAsync;\n\t\treturn;\n\t}\n')
+ # GC accounting (FlashStage.allocStats gcCount/gcMs): automatic cycle collections run inside whatever script
+ # allocates, so they show up as 40+ ms spikes in unrelated handlers.
+
+@@ -80,7 +50,7 @@
+ ENGINE_PATCHES.append(('src/modules/sound/native/sound_sfx.c',
+     """static int sfx_read_file(const char *path, uint8_t **out, int *out_size, char *detail,
+     size_t detail_size) {
+-    FILE *file = fopen(path, "rb");""",
++    bool optical = athena_disc_io_path(path);""",
+     """static FILE *cf2_sfx_pack;
+ static char cf2_sfx_pack_name[256];
+ void cf2_cd_lock(void);
+@@ -168,7 +138,7 @@
+     const char *cf2_hash = strchr(path, '#');
+     if (cf2_hash)
+         return cf2_sfx_pack_read(path, cf2_hash, out, out_size);
+-    FILE *file = fopen(path, "rb");"""))
++    bool optical = athena_disc_io_path(path);"""))
+ # Music streams (WAV 22050 Hz, played as is) read the file one 4 KB block at a time: ~22 disc reads a second, and a
+ # page or sound read from the disc mid-match ping-ponged the drive head between the files (one seek per 2 KB
+ # sector; a 34 KB page took 0.4-4 s from the ISO). WAV data is now read through a 32 KB buffer (0.37 s of music).
+@@ -200,6 +170,17 @@
+ void cf2_cd_unlock(void) {
+     if (cf2_cd_sema >= 0)
+         SignalSema(cf2_cd_sema);
++}
++
++static long file_read(int fd, void *out, size_t bytes) {
++    size_t done = 0;
++    while (done < bytes) {
++        ssize_t got = read(fd, (char *)out + done, bytes - done);
++        if (got <= 0)
++            return done ? (long)done : got;
++        done += got;
++    }
++    return (long)done;
+ }
+
+ #define CF2_SB_SIZE 32768
+@@ -571,22 +552,24 @@
+
+ /* libvorbisfile reads through the stream's descriptor too. */"""))
+ ENGINE_PATCHES.append(('src/modules/sound/native/sound_stream.c',
+-    """/* read() until `bytes` or the end of the file; -1 on error. */
+-static long file_read(int fd, void *out, size_t bytes) {
+-    size_t done = 0;
+-""",
++    "static long stream_read(AthenaSoundStream *stream, void *out, size_t bytes) {",
+     """static long cf2_file_read_hook(int fd, void *out, size_t bytes);
+-
+-/* read() until `bytes` or the end of the file; -1 on error. */
+-static long file_read(int fd, void *out, size_t bytes) {
+-    size_t done = 0;
+-    long cf2_v = cf2_file_read_hook(fd, out, bytes);
+-    if (cf2_v != -2)
+-        return cf2_v;
+-"""))
++static int cf2_open(const char *path, int flags);
++static off_t cf2_lseek(int fd, off_t offset, int whence);
++
++static long stream_read(AthenaSoundStream *stream, void *out, size_t bytes) {
++    long result = cf2_file_read_hook(stream->fd, out, bytes);
++    if (result != -2)
++        return result;"""))
+ ENGINE_PATCHES.append(('src/modules/sound/native/sound_stream.c',
+-    "        read_bytes = file_read(stream->fd, out, bytes);",
+-    "        read_bytes = cf2_buffered_read(stream->fd, out, bytes);"))
++    "off_t position = lseek(stream->fd, offset, whence);",
++    "off_t position = cf2_lseek(stream->fd, offset, whence);"))
++ENGINE_PATCHES.append(('src/modules/sound/native/sound_stream.c',
++    "int fd = open(stream->path, O_RDONLY);",
++    "int fd = cf2_open(stream->path, O_RDONLY);"))
++ENGINE_PATCHES.append(('src/modules/sound/native/sound_stream.c',
++    "        read_bytes = stream_read(stream, out, bytes);",
++    "        read_bytes = stream->fd < 0 ? stream_read(stream, out, bytes) : cf2_buffered_read(stream->fd, out, bytes);"))
+ # Function source text is kept per compiled function only for Function.prototype.toString, and nested functions
+ # repeat their parents' text: the translated scripts (game/as2.js, functions nested in frame functions) held
+ # megabytes the page cache needs. AS2 never shows function source (String(f) is "[type Function]"); line numbers
+@@ -599,17 +582,6 @@
+         b->debug.source = NULL;
+         b->debug.source_len = 0;
+     }"""))
+-ENGINE_PATCHES.append(('src/modules/graphics/native/graphics.c',) + ASYNC_FLIP_DECL)
+-ENGINE_PATCHES.append(('src/modules/graphics/native/graphics.c',) + ASYNC_FLIP_FUNC)
+-# Texture function for textured gouraud triangles (FlashStage): COLOR_MODULATE normally; HIGHLIGHT2 (Cv = Cf * Ct + Af,
+-# Av = At) for the add pass of a colour transform, which with Cf = 0 draws the flat colour Af through the texel
+-# alpha (Flash's multiplier-0 / add-N silhouettes and white flashes; MODULATE tinted those by the art instead).
+-ENGINE_PATCHES.append(('src/modules/graphics/native/owl_draw.c',
+-    'void draw_tex_triangle_gouraud_list(GSSURFACE* source, float x, float y, prim_tex_gouraud_triangle *list, int list_size) {',
+-    'int athena_tex_function = COLOR_MODULATE;\n\n' + 'void draw_tex_triangle_gouraud_list(GSSURFACE* source, float x, float y, prim_tex_gouraud_triangle *list, int list_size) {'))
+-ENGINE_PATCHES.append(('src/modules/graphics/native/owl_draw.c',
+-    '\towl_add_uint(packet, VIF_CODE(5+packet_list_size, 0, VIF_DIRECT, 0)); \n\t\n\towl_add_tag(packet, GIF_AD, GIFTAG(3, 1, 0, 0, 0, 1));\n\n\tint tw, th;\n\tathena_set_tw_th(source, &tw, &th);\n\n\towl_add_tag(packet, \n\t\tGS_TEX0_1+gsGlobal->PrimContext, \n\t\tGS_SETREG_TEX0((source->Vram & ~GRAPHICS_TRANSFER_REQUEST_MASK)/256,\n\t\t\t\t\t  source->TBW, \n\t\t\t\t\t  source->PSM,\n\t\t\t\t\t  tw, th, \n\t\t\t\t\t  gsGlobal->PrimAlphaEnable, \n\t\t\t\t\t  COLOR_MODULATE,',
+-    '\towl_add_uint(packet, VIF_CODE(5+packet_list_size, 0, VIF_DIRECT, 0)); \n\t\n\towl_add_tag(packet, GIF_AD, GIFTAG(3, 1, 0, 0, 0, 1));\n\n\tint tw, th;\n\tathena_set_tw_th(source, &tw, &th);\n\n\towl_add_tag(packet, \n\t\tGS_TEX0_1+gsGlobal->PrimContext, \n\t\tGS_SETREG_TEX0((source->Vram & ~GRAPHICS_TRANSFER_REQUEST_MASK)/256,\n\t\t\t\t\t  source->TBW, \n\t\t\t\t\t  source->PSM,\n\t\t\t\t\t  tw, th, \n\t\t\t\t\t  gsGlobal->PrimAlphaEnable, \n\t\t\t\t\t  athena_tex_function,'))
+ # QuickJS float32 values: Athena computes int/float32 (and int + double) arithmetic in single precision on the EE
+ # FPU, which has no NaN or Infinity (exponent 255 is an ordinary number: 300 + NaN gave 3.40282e38). AS2 relies on
+ # both (undefined arithmetic is NaN and is ignored by _x/_y; min/max start at Infinity): the camera's first frame
+@@ -709,7 +681,7 @@
+         shutil.copy2(source,build/source.name)
+     shutil.copy2(args.athena/'catalog.json',build/'catalog.json')
+     (build/'bin').mkdir(exist_ok=True)
+-    for name,old,new in ENGINE_PATCHES:
++    for name,old,new in ([] if args.native else ENGINE_PATCHES):
+         target=build/name
+         text=target.read_text()
+         if text.count(old)!=1: raise SystemExit('engine patch does not apply to '+name)
+@@ -723,7 +695,7 @@
+     image=json.loads(subprocess.check_output([args.engine,'image','inspect',args.image],text=True))[0]
+     (ROOT/'analysis').mkdir(exist_ok=True)
+     if args.native:
+-        # Same isolated tree and engine patches; the app sources go under src/ so they include module headers as
++        # The native app uses official engine APIs. The sources go under src/ so they include module headers as
+         # ../modules/<id>/... . RUNTIME=native builds its own object directory next to the QuickJS one.
+         app=build/'src/cf2app'
+         if app.exists(): shutil.rmtree(app)

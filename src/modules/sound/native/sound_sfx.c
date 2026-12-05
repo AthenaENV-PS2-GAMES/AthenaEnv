@@ -1,4 +1,5 @@
 #include <limits.h>
+#include <fcntl.h>
 #include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,8 @@
 #include <audsrv.h>
 
 #include <athena/debug.h>
+#include <athena/disc_io.h>
+#include <athena/iop_manager.h>
 #include <athena/mutex.h>
 #include <athena/sound.h>
 #include <athena/thread.h>
@@ -53,6 +56,11 @@ struct AthenaSfx {
     audsrv_adpcm_t adpcm;
     /* Kept to upload the sample again after an IOP reset. */
     char *path;
+    uint32_t file_offset, file_size;
+    uint8_t *memory;
+    size_t memory_capacity;
+    int memory_size;
+    AdpcmHeader header;
     /* audsrv session the sample was uploaded to. */
     uint32_t generation;
     /* Mirror of audsrv's sample list, in upload order (see memory stats). */
@@ -87,6 +95,9 @@ static AthenaSfx *resident_head;
 static AthenaSfx *resident_tail;
 static uint32_t resident_bytes;
 static uint32_t resident_count;
+static size_t ee_bytes;
+static size_t ee_budget = 2u * 1024 * 1024;
+static uint32_t ee_evictions;
 
 static void sfx_forget_channel_levels(void) {
     for (int i = 0; i < ATHENA_SOUND_CHANNELS; i++) {
@@ -148,48 +159,71 @@ static bool sfx_is_current(const AthenaSfx *sfx) {
  * Reads an .adp file into a DMA-ready buffer. Touches no shared state, so
  * it also runs on the loadSfxAsync() worker; `detail` explains failures.
  */
-static int sfx_read_file(const char *path, uint8_t **out, int *out_size, char *detail,
+static int sfx_read_file(const char *path, int fd, uint32_t start, uint32_t length,
+    uint8_t **out, int *out_size, char *detail,
     size_t detail_size) {
-    FILE *file = fopen(path, "rb");
-    long size;
-    size_t padded;
-    uint8_t *buffer;
-
-    if (!file)
-        return ATHENA_SOUND_ERR_OPEN;
-    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) < 0 ||
-        fseek(file, 0, SEEK_SET) != 0) {
-        fclose(file);
-        return ATHENA_SOUND_ERR_READ;
+    bool optical = athena_disc_io_path(path);
+    bool owned = fd < 0;
+    unsigned session = iopman_reset_count();
+    if (owned) {
+        bool locked = athena_disc_io_begin(optical);
+        fd = open(path, O_RDONLY);
+        athena_disc_io_end(locked);
     }
+    if (fd < 0)
+        return ATHENA_SOUND_ERR_OPEN;
+
+    int result = ATHENA_SOUND_ERR_READ;
+    uint8_t *buffer = NULL;
+    bool locked = athena_disc_io_begin(optical);
+    off_t size = lseek(fd, 0, SEEK_END);
+    bool seek_ok = size >= 0 && start <= (uint64_t)size && length <= (uint64_t)size - start &&
+        lseek(fd, (off_t)start, SEEK_SET) == (off_t)start;
+    athena_disc_io_end(locked);
+    if (!seek_ok)
+        goto done;
+    if (length)
+        size = length;
     if (size <= ADPCM_HEADER_SIZE) {
-        fclose(file);
-        return ATHENA_SOUND_ERR_FORMAT;
+        result = ATHENA_SOUND_ERR_FORMAT;
+        goto done;
     }
     if ((unsigned long)size > ADPCM_MAX_SIZE) {
-        fclose(file);
         snprintf(detail, detail_size, "%ld bytes, SPU2 sample memory holds %u",
-            size - ADPCM_HEADER_SIZE, SPU_SAMPLE_END - SPU_SAMPLE_BASE);
-        return ATHENA_SOUND_ERR_SPU_MEMORY;
+            (long)size - ADPCM_HEADER_SIZE, SPU_SAMPLE_END - SPU_SAMPLE_BASE);
+        result = ATHENA_SOUND_ERR_SPU_MEMORY;
+        goto done;
     }
     /* SIF DMA moves 16-byte blocks from a cache-line aligned buffer. */
-    padded = ((size_t)size + 63) & ~(size_t)63;
+    size_t padded = ((size_t)size + 63) & ~(size_t)63;
     buffer = memalign(64, padded);
     if (!buffer) {
-        fclose(file);
-        return ATHENA_SOUND_ERR_MEMORY;
+        result = ATHENA_SOUND_ERR_MEMORY;
+        goto done;
     }
-    if (fread(buffer, 1, (size_t)size, file) != (size_t)size) {
-        fclose(file);
-        free(buffer);
-        return ATHENA_SOUND_ERR_READ;
+    for (size_t offset = 0; offset < (size_t)size; ) {
+        size_t chunk = (size_t)size - offset;
+        if (optical && chunk > ATHENA_DISC_READ_CHUNK)
+            chunk = ATHENA_DISC_READ_CHUNK;
+        locked = athena_disc_io_begin(optical);
+        ssize_t got = session == iopman_reset_count() ? read(fd, buffer + offset, chunk) : -1;
+        athena_disc_io_end(locked);
+        if (got <= 0)
+            goto done;
+        offset += (size_t)got;
     }
-    fclose(file);
     memset(buffer + size, 0, padded - (size_t)size);
     SyncDCache(buffer, buffer + padded);
     *out = buffer;
     *out_size = (int)size;
-    return ATHENA_SOUND_OK;
+    result = ATHENA_SOUND_OK;
+
+done:
+    if (owned && session == iopman_reset_count())
+        close(fd);
+    if (result != ATHENA_SOUND_OK)
+        free(buffer);
+    return result;
 }
 
 /*
@@ -228,12 +262,13 @@ static int sfx_validate(const uint8_t *buffer, int size, AdpcmHeader *header, ch
 }
 
 /* Reads and checks `path`; the buffer is the caller's on success. Any thread. */
-static int sfx_read_checked(const char *path, uint8_t **buffer, int *size, AdpcmHeader *header,
+static int sfx_read_checked(const char *path, int fd, uint32_t offset, uint32_t length,
+    uint8_t **buffer, int *size, AdpcmHeader *header,
     char *detail, size_t detail_size) {
     int status;
 
     detail[0] = '\0';
-    status = sfx_read_file(path, buffer, size, detail, detail_size);
+    status = sfx_read_file(path, fd, offset, length, buffer, size, detail, detail_size);
     if (status < 0)
         return status;
     status = sfx_validate(*buffer, *size, header, detail, detail_size);
@@ -244,9 +279,39 @@ static int sfx_read_checked(const char *path, uint8_t **buffer, int *size, Adpcm
     return status;
 }
 
+/* audsrv can only reclaim a suffix. Skip file-backed samples and any
+ * owner of a live voice, including muted loops whose key is still on. */
+static bool sfx_evict_tail(void) {
+    AthenaSfx *tail = resident_tail;
+    if (!tail || !tail->memory)
+        return false;
+    for (int channel = 0; channel < ATHENA_SOUND_CHANNELS; channel++) {
+        if (channel_owner[channel] == tail &&
+            (tail->loop || audsrv_is_adpcm_playing(channel, &tail->adpcm) != 0))
+            return false;
+    }
+    if (audsrv_free_adpcm(&tail->adpcm) != AUDSRV_ERR_NOERROR)
+        return false;
+    for (int channel = 0; channel < ATHENA_SOUND_CHANNELS; channel++) {
+        if (channel_owner[channel] == tail) {
+            channel_owner[channel] = NULL;
+            channel_stopped[channel] = false;
+        }
+    }
+    sfx_unlink(tail);
+    ee_evictions++;
+    return true;
+}
+
+static void sfx_metadata(AthenaSfx *sfx, const AdpcmHeader *header) {
+    sfx->samples = header->samples;
+    sfx->rate = (int)(((uint64_t)header->pitch * 48000) / 4096);
+    sfx->loop = header->loop != 0;
+}
+
 /*
- * Uploads a checked file into the current audsrv session and frees the
- * buffer. Script thread only: it updates the sample and channel tables.
+ * Uploads a checked buffer into the current audsrv session. Transient
+ * file buffers are freed; EE-backed samples keep their copy. Script thread only: it updates the sample and channel tables.
  */
 static int sfx_upload_buffer(AthenaSfx *sfx, uint8_t *buffer, int size, const AdpcmHeader *header) {
     uint32_t data_size = (uint32_t)size - ADPCM_HEADER_SIZE;
@@ -255,8 +320,10 @@ static int sfx_upload_buffer(AthenaSfx *sfx, uint8_t *buffer, int size, const Ad
 
     status = athena_sound_ensure();
     if (status < 0) {
-        free(buffer);
+        if (!sfx->memory) free(buffer);
         return status;
+    }
+    while (sfx->memory && sfx_next_address() + data_size > SPU_SAMPLE_END && sfx_evict_tail()) {
     }
     next_address = sfx_next_address();
     if (next_address + data_size > SPU_SAMPLE_END) {
@@ -269,16 +336,16 @@ static int sfx_upload_buffer(AthenaSfx *sfx, uint8_t *buffer, int size, const Ad
                 (unsigned)data_size, (unsigned)free_bytes, (unsigned)wasted);
         else
             sound_set_detail("needs %u bytes, %u free", (unsigned)data_size, (unsigned)free_bytes);
-        free(buffer);
+        if (!sfx->memory) free(buffer);
         return ATHENA_SOUND_ERR_SPU_MEMORY;
     }
 
     status = audsrv_load_adpcm(&sfx->adpcm, buffer, size);
     /* The IOP keeps its own copy in SPU2 RAM; the EE buffer is not needed. */
-    free(buffer);
+    if (!sfx->memory) free(buffer);
     sfx->adpcm.buffer = NULL;
     if (status != AUDSRV_ERR_NOERROR) {
-        dbgprintf("[Sound] audsrv_load_adpcm(%s) failed: %d\n", sfx->path, status);
+        dbgprintf("[Sound] audsrv_load_adpcm(%s) failed: %d\n", sfx->path ? sfx->path : "EE memory", status);
         if (status == -AUDSRV_ERR_OUT_OF_MEMORY) {
             /* The EE side also stages the file in IOP heap memory. */
             sound_set_detail("the IOP heap has no room for %d bytes", size);
@@ -289,27 +356,29 @@ static int sfx_upload_buffer(AthenaSfx *sfx, uint8_t *buffer, int size, const Ad
 
     sfx_link(sfx, data_size);
     sfx->generation = sound_iop_generation();
-    sfx->samples = header->samples;
-    sfx->rate = (int)(((uint64_t)header->pitch * 48000) / 4096);
-    sfx->loop = header->loop != 0;
+    sfx_metadata(sfx, header);
     /* Once per session: games load the same sample many times. */
     if (header->channels > 1 && !stereo_warned) {
         dbgprintf("[Sound] %s: audsrv plays only the first channel of a stereo .adp "
-            "(tools/wav2adp.js mixes stereo down to mono)\n", sfx->path);
+            "(tools/wav2adp.js mixes stereo down to mono)\n", sfx->path ? sfx->path : "EE memory");
         stereo_warned = true;
     }
     return ATHENA_SOUND_OK;
 }
 
 /* Reads, checks and uploads sfx->path into the current audsrv session. */
-static int sfx_upload(AthenaSfx *sfx) {
+static int sfx_upload(AthenaSfx *sfx, int fd) {
     char detail[160];
     AdpcmHeader header;
     uint8_t *buffer = NULL;
     int size = 0;
     int status;
 
-    status = sfx_read_checked(sfx->path, &buffer, &size, &header, detail, sizeof(detail));
+    if (sfx->memory)
+        return sfx_upload_buffer(sfx, sfx->memory, sfx->memory_size, &sfx->header);
+
+    status = sfx_read_checked(sfx->path, fd, sfx->file_offset, sfx->file_size,
+        &buffer, &size, &header, detail, sizeof(detail));
     if (status < 0) {
         if (detail[0])
             sound_set_detail("%s", detail);
@@ -323,8 +392,8 @@ static AthenaSfx *sfx_new(const char *path) {
 
     if (!sfx)
         return NULL;
-    sfx->path = sound_absolute_path(path);
-    if (!sfx->path) {
+    sfx->path = path ? sound_absolute_path(path) : NULL;
+    if (path && !sfx->path) {
         free(sfx);
         return NULL;
     }
@@ -333,11 +402,13 @@ static AthenaSfx *sfx_new(const char *path) {
 }
 
 static void sfx_delete(AthenaSfx *sfx) {
+    ee_bytes -= sfx->memory_capacity;
+    free(sfx->memory);
     free(sfx->path);
     free(sfx);
 }
 
-AthenaSfx *athena_sfx_load(const char *path, int *result) {
+static AthenaSfx *sfx_load_file(const char *path, int fd, uint32_t offset, uint32_t size, int *result) {
     AthenaSfx *sfx;
     int status;
 
@@ -351,7 +422,9 @@ AthenaSfx *athena_sfx_load(const char *path, int *result) {
         status = ATHENA_SOUND_ERR_MEMORY;
         goto fail;
     }
-    status = sfx_upload(sfx);
+    sfx->file_offset = offset;
+    sfx->file_size = size;
+    status = sfx_upload(sfx, fd);
     if (status < 0) {
         sfx_delete(sfx);
         goto fail;
@@ -364,6 +437,90 @@ fail:
     if (result)
         *result = status;
     return NULL;
+}
+
+AthenaSfx *athena_sfx_load(const char *path, int *result) {
+    return sfx_load_file(path, -1, 0, 0, result);
+}
+
+AthenaSfx *athena_sfx_load_file_range(const char *path, int fd, uint32_t offset, uint32_t size, int *result) {
+    if (fd < -1 || !size) {
+        sound_set_detail(NULL);
+        if (result)
+            *result = ATHENA_SOUND_ERR_ARGS;
+        return NULL;
+    }
+    return sfx_load_file(path, fd, offset, size, result);
+}
+
+bool athena_sfx_set_ee_budget(size_t bytes) {
+    if (bytes < ee_bytes)
+        return false;
+    ee_budget = bytes;
+    return true;
+}
+
+AthenaSfx *athena_sfx_cache_memory(const void *data, size_t size, int *result) {
+    AthenaSfx *sfx = NULL;
+    AdpcmHeader header;
+    char detail[160] = "";
+    int status = ATHENA_SOUND_ERR_FORMAT;
+
+    sound_set_detail(NULL);
+    if (!data || size <= ADPCM_HEADER_SIZE)
+        goto done;
+    if (size > ADPCM_MAX_SIZE) {
+        status = ATHENA_SOUND_ERR_SPU_MEMORY;
+        goto done;
+    }
+    status = sfx_validate(data, size, &header, detail, sizeof(detail));
+    if (status < 0)
+        goto done;
+    status = ATHENA_SOUND_ERR_MEMORY;
+    size_t capacity = (size + 63) & ~(size_t)63;
+    if (capacity > ee_budget - ee_bytes) {
+        sound_set_detail("EE SFX budget exhausted");
+        goto done;
+    }
+    sfx = sfx_new(NULL);
+    if (!sfx)
+        goto done;
+    sfx->memory = memalign(64, capacity);
+    if (!sfx->memory) {
+        sfx_delete(sfx);
+        sfx = NULL;
+        goto done;
+    }
+    memcpy(sfx->memory, data, size);
+    memset(sfx->memory + size, 0, capacity - size);
+    SyncDCache(sfx->memory, sfx->memory + capacity);
+    sfx->memory_capacity = capacity;
+    sfx->memory_size = size;
+    sfx->header = header;
+    sfx_metadata(sfx, &header);
+    ee_bytes += capacity;
+    status = ATHENA_SOUND_OK;
+
+done:
+    if (detail[0])
+        sound_set_detail("%s", detail);
+    if (result)
+        *result = status;
+    return sfx;
+}
+
+AthenaSfx *athena_sfx_load_memory(const void *data, size_t size, int *result) {
+    AthenaSfx *sfx = athena_sfx_cache_memory(data, size, result);
+    if (!sfx)
+        return NULL;
+    int status = sfx_upload(sfx, -1);
+    if (result)
+        *result = status;
+    if (status < 0) {
+        sfx_delete(sfx);
+        return NULL;
+    }
+    return sfx;
 }
 
 /* --- Loading on a worker thread ------------------------------------------ */
@@ -401,7 +558,7 @@ static int sfx_read_run(AthenaJob *job, void *data) {
     int size = 0;
     int status;
 
-    status = sfx_read_checked(read->path, &buffer, &size, &header, detail, sizeof(detail));
+    status = sfx_read_checked(read->path, -1, 0, 0, &buffer, &size, &header, detail, sizeof(detail));
     /* A read cannot be interrupted, but a cancelled one is not kept. */
     if (athena_job_should_stop(job)) {
         free(buffer);
@@ -588,8 +745,7 @@ void athena_sfx_destroy(AthenaSfx *sfx) {
     if (current)
         audsrv_free_adpcm(&sfx->adpcm);
     sfx_unlink(sfx);
-    free(sfx->path);
-    free(sfx);
+    sfx_delete(sfx);
 }
 
 /* Uploads the sample again if an IOP reset dropped it. */
@@ -601,9 +757,9 @@ static int sfx_ensure_resident(AthenaSfx *sfx) {
     sound_set_detail(NULL);
     /* Its old list entry belonged to the previous session. */
     sfx_unlink(sfx);
-    status = sfx_upload(sfx);
+    status = sfx_upload(sfx, -1);
     if (status < 0)
-        dbgprintf("[Sound] reloading %s after an IOP reset failed: %s\n", sfx->path,
+        dbgprintf("[Sound] reloading %s failed: %s\n", sfx->path ? sfx->path : "EE memory",
             athena_sound_result_string(status));
     return status;
 }
@@ -613,8 +769,9 @@ static bool sfx_channel_idle(int channel) {
 
     if (!owner)
         return true;
-    if (owner->loop ? !channel_stopped[channel] :
-        audsrv_is_adpcm_playing(channel, &owner->adpcm) == 1)
+    if (owner->loop)
+        return channel_stopped[channel];
+    if (audsrv_is_adpcm_playing(channel, &owner->adpcm) == 1)
         return false;
     sfx_release_channel(channel);
     return true;
@@ -803,4 +960,7 @@ void athena_sfx_get_memory_stats(AthenaSoundMemoryStats *stats) {
     stats->free = stats->total - used;
     stats->wasted = used - resident_bytes;
     stats->samples = resident_count;
+    stats->ee_bytes = ee_bytes;
+    stats->ee_budget = ee_budget;
+    stats->ee_evictions = ee_evictions;
 }

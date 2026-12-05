@@ -72,6 +72,10 @@ ifneq ($(filter $(TEXTURE3D_COMPACT_CANONICAL),0 1),$(TEXTURE3D_COMPACT_CANONICA
 endif
 EE_CFLAGS += -DATHENA_TEXTURE3D_COMPACT_CANONICAL=$(TEXTURE3D_COMPACT_CANONICAL)
 
+QUICKJS_FAST_ALLOC ?= 0
+ifneq ($(filter $(QUICKJS_FAST_ALLOC),0 1),$(QUICKJS_FAST_ALLOC))
+  $(error QUICKJS_FAST_ALLOC must be 0 or 1)
+endif
 MEMORY_DIAGNOSTICS ?= 0
 ifneq ($(filter $(MEMORY_DIAGNOSTICS),0 1),$(MEMORY_DIAGNOSTICS))
   $(error MEMORY_DIAGNOSTICS must be 0 or 1)
@@ -91,6 +95,9 @@ endif
 endif
 EE_CFLAGS += -DATHENA_OWL_PACKET_QWORDS=$(OWL_PACKET_QWORDS) -DATHENA_OWL_DIAGNOSTICS=$(OWL_DIAGNOSTICS)
 BUILD_TAG = $(RUNTIME)
+ifeq ($(RUNTIME)-$(QUICKJS_FAST_ALLOC),quickjs-1)
+  BUILD_TAG := $(BUILD_TAG)-fastalloc
+endif
 ifeq ($(MEMORY_DIAGNOSTICS),1)
   BUILD_TAG := $(BUILD_TAG)-memstats
 endif
@@ -164,7 +171,7 @@ endif
 
 CORE = core/boot.o core/memory.o core/ee_tools.o core/iop_manager.o core/iop_registry.o \
        core/module_registry.o core/strUtils.o core/excepHandler.o core/exceptions.o \
-       core/sioprintf.o core/athena_math.o core/posix.o
+       core/sioprintf.o core/athena_math.o core/posix.o core/disc_io.o
 
 INI_READER = readini/src/readini.o
 
@@ -188,6 +195,10 @@ ifeq ($(RUNTIME),quickjs)
                  $(JS_CORE) $(call src_to_obj,$(MODULE_JS_SRCS)) $(MODULE_JS_EMBED:%=%.o)
   EE_INCS += -Isrc/runtime/quickjs/include -Isrc/quickjs
   EE_CFLAGS += -DATHENA_RUNTIME_QUICKJS -DCONFIG_BIGNUM
+  ifeq ($(QUICKJS_FAST_ALLOC),1)
+    RUNTIME_OBJS += runtime/quickjs/fast_alloc.o
+    EE_CFLAGS += -DATHENA_QUICKJS_FAST_ALLOC
+  endif
 else
   RUNTIME_OBJS = runtime/native/main.o
   EE_CFLAGS += -DATHENA_RUNTIME_NATIVE

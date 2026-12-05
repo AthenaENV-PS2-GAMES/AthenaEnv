@@ -323,6 +323,8 @@ void fntInit()
 {
     int i;
 
+    if (font_library_ready)
+        return;
     if (FT_Init_FreeType(&font_library)) {
         // just report over the ps2link
         return;
@@ -380,8 +382,14 @@ int fntLoadMemory(const char *path, void *data, int data_size, int size)
     font_t *font = NULL;
     int id;
 
-    if (!font_library_ready)
-        return FNT_ERROR;
+    if (!font_library_ready) {
+        graphics_service_init();
+        if (!getGSGLOBAL())
+            return FNT_ERROR;
+        fntInit();
+        if (!font_library_ready)
+            return FNT_ERROR;
+    }
     size = fntClampSize(size);
 
     id = fntFindShared(path, size);

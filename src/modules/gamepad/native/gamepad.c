@@ -570,6 +570,14 @@ AthenaGamepadResult athena_gamepad_core_init(void) {
     return ATHENA_GAMEPAD_OK;
 }
 
+bool athena_gamepad_core_port_ready(int port) {
+    if (!gamepad_initialized || port < 0 || port >= GAMEPAD_PORTS)
+        return false;
+    const GamepadDevice *device = &gamepad_devices[gamepad_port_device(port, 0)];
+    return device->open && device->connected && device->phase == GAMEPAD_PHASE_READY &&
+        device->pending == GAMEPAD_PENDING_NONE;
+}
+
 uint16_t athena_gamepad_core_peek(int port) {
     struct padButtonStatus status;
     int state;

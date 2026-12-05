@@ -18,6 +18,7 @@ uint32_t graphics_finished_frames(void) { return finished_frames; }
 uint32_t graphics_idle_count(void) { return idle_count; }
 void graphics_finish_wait(void) {
     if(!finish_pending) return;
+    graphics_wait_vblank_pending();
     owl_wait_generation(owl_flush_generation());
     while(!GS_CSR_FINISH) {}
     GS_SETREG_CSR_FINISH(1); finish_pending=false;

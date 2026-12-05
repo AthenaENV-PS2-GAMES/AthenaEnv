@@ -226,6 +226,11 @@ static JSValue js_sound_get_memory_stats(JSContext *ctx, JSValueConst this_val, 
     JS_SetPropertyStr(ctx, object, "free", JS_NewUint32(ctx, stats.free));
     JS_SetPropertyStr(ctx, object, "wasted", JS_NewUint32(ctx, stats.wasted));
     JS_SetPropertyStr(ctx, object, "samples", JS_NewUint32(ctx, stats.samples));
+    JS_SetPropertyStr(ctx, object, "eeBytes", JS_NewInt64(ctx, stats.ee_bytes));
+    JS_SetPropertyStr(ctx, object, "eeBudget", JS_NewInt64(ctx, stats.ee_budget));
+    JS_SetPropertyStr(ctx, object, "eeEvictions", JS_NewUint32(ctx, stats.ee_evictions));
+    JS_SetPropertyStr(ctx, object, "streamUnderruns", JS_NewUint32(ctx, athena_sound_stream_underruns()));
+    JS_SetPropertyStr(ctx, object, "streamPreloadUsed", JS_NewInt64(ctx, athena_sound_stream_preload_used()));
     return object;
 }
 
@@ -336,7 +341,8 @@ static AthenaSoundStream *stream_this(JSContext *ctx, JSValueConst value) {
     return entry ? entry->stream : NULL;
 }
 
-static JSValue js_stream_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv) {
+static JSValue js_stream_open(JSContext *ctx, JSValueConst new_target, int argc,
+    JSValueConst *argv, bool preload) {
     AthenaSoundStream *stream;
     JSSoundStream *entry;
     const char *path;
@@ -348,7 +354,7 @@ static JSValue js_stream_ctor(JSContext *ctx, JSValueConst new_target, int argc,
     path = sound_path(ctx, argv[0], "Sound.Stream");
     if (!path)
         return JS_EXCEPTION;
-    stream = athena_sound_stream_open(path, &result);
+    stream = preload ? athena_sound_stream_preload(path, &result) : athena_sound_stream_open(path, &result);
     if (!stream) {
         object = sound_throw(ctx, "Sound.Stream", result, path, true);
         JS_FreeCString(ctx, path);
@@ -377,6 +383,14 @@ static JSValue js_stream_ctor(JSContext *ctx, JSValueConst new_target, int argc,
     js_streams = entry;
     JS_SetOpaque(object, entry);
     return object;
+}
+
+static JSValue js_stream_ctor(JSContext *ctx, JSValueConst target, int argc, JSValueConst *argv) {
+    return js_stream_open(ctx, target, argc, argv, false);
+}
+
+static JSValue js_stream_preload(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    return js_stream_open(ctx, JS_UNDEFINED, argc, argv, true);
 }
 
 static JSValue js_stream_play(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -594,6 +608,29 @@ static JSValue js_sfx_ctor(JSContext *ctx, JSValueConst new_target, int argc, JS
     JS_FreeCString(ctx, path);
 
     object = sound_new_object(ctx, new_target, sfx_class_id);
+    if (JS_IsException(object)) {
+        athena_sfx_destroy(sfx);
+        return object;
+    }
+    JS_SetOpaque(object, sfx);
+    return object;
+}
+
+static JSValue js_sfx_from_memory(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    size_t size;
+    int result;
+    if (!sound_argc(ctx, argc, 1, 2, "Sound.Sfx.fromMemory"))
+        return JS_EXCEPTION;
+    if (argc == 2 && !JS_IsBool(argv[1]))
+        return JS_ThrowTypeError(ctx, "defer must be a boolean");
+    const uint8_t *data = JS_GetArrayBuffer(ctx, &size, argv[0]);
+    if (!data)
+        return JS_EXCEPTION;
+    AthenaSfx *sfx = argc == 2 && JS_ToBool(ctx, argv[1])
+        ? athena_sfx_cache_memory(data, size, &result) : athena_sfx_load_memory(data, size, &result);
+    if (!sfx)
+        return sound_throw(ctx, "Sound.Sfx.fromMemory", result, NULL, true);
+    JSValue object = JS_NewObjectClass(ctx, sfx_class_id);
     if (JS_IsException(object)) {
         athena_sfx_destroy(sfx);
         return object;
@@ -865,7 +902,8 @@ static const JSCFunctionListEntry sound_module_funcs[] = {
 
 static int sound_define_class(JSContext *ctx, JSModuleDef *m, JSClassID *class_id,
     const JSClassDef *class_def, JSCFunction *ctor, const char *name,
-    const JSCFunctionListEntry *proto_funcs, int proto_count) {
+    const JSCFunctionListEntry *proto_funcs, int proto_count,
+    const char *static_name, JSCFunction *static_func, int static_arity) {
     JSValue proto, constructor;
 
     if (athena_register_class(ctx, class_id, class_def) < 0)
@@ -880,6 +918,12 @@ static int sound_define_class(JSContext *ctx, JSModuleDef *m, JSClassID *class_i
         JS_FreeValue(ctx, proto);
         return -1;
     }
+    if (JS_SetPropertyStr(ctx, constructor, static_name,
+        JS_NewCFunction(ctx, static_func, static_name, static_arity)) < 0) {
+        JS_FreeValue(ctx, constructor);
+        JS_FreeValue(ctx, proto);
+        return -1;
+    }
     JS_SetConstructor(ctx, constructor, proto);
     JS_SetClassProto(ctx, *class_id, proto);
     return JS_SetModuleExport(ctx, m, name, constructor);
@@ -887,9 +931,9 @@ static int sound_define_class(JSContext *ctx, JSModuleDef *m, JSClassID *class_i
 
 static int sound_module_init(JSContext *ctx, JSModuleDef *m) {
     if (sound_define_class(ctx, m, &stream_class_id, &stream_class, js_stream_ctor, "Stream",
-            stream_proto, countof(stream_proto)) < 0 ||
+            stream_proto, countof(stream_proto), "preload", js_stream_preload, 1) < 0 ||
         sound_define_class(ctx, m, &sfx_class_id, &sfx_class, js_sfx_ctor, "Sfx",
-            sfx_proto, countof(sfx_proto)) < 0)
+            sfx_proto, countof(sfx_proto), "fromMemory", js_sfx_from_memory, 2) < 0)
         return -1;
     return JS_SetModuleExportList(ctx, m, sound_module_funcs, countof(sound_module_funcs));
 }

@@ -58,6 +58,16 @@ bool athena_screen_param_valid(int param, uint64_t value);
 AthenaScreenResult athena_screen_set_param(int param, uint64_t value);
 AthenaScreenResult athena_screen_get_param(int param, uint64_t *out);
 
+typedef enum {
+    ATHENA_SCREEN_FLIP_SYNC,
+    ATHENA_SCREEN_FLIP_VBLANK_ASYNC,
+} AthenaScreenFlipMode;
+
+/* Async applies to double-buffered modes with vsync. Main thread. */
+AthenaScreenResult athena_screen_set_flip_mode(AthenaScreenFlipMode mode);
+/* Optional explicit wait; the first draw of the next frame also waits. */
+void athena_screen_wait_present(void);
+
 /* Bytes of VRAM still free; 0 before graphics init. */
 uint32_t athena_screen_free_vram(void);
 

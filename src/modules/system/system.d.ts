@@ -53,6 +53,33 @@ declare namespace System {
         heapTopFree: number;
         /** Free bytes outside the top chunk; a fragmentation indicator. */
         heapNonTopFree: number;
+        linkedImageSpan: number;
+        physicalEE: number;
+        heapStart: number;
+        heapBreak: number;
+        heapLimit: number;
+        heapCapacity: number;
+        heapUncommitted: number;
+        /** Top chunk plus uncommitted bytes, before alignment, metadata and allocator rounding. */
+        heapTopSpan: number;
+        /** Exact reusable payload when supported by the allocator. */
+        heapLargestFree: number | null;
+        jsMallocSize: number;
+        jsMallocCount: number;
+        jsMemoryUsedEstimate: number;
+        tracking: {
+            enabled: boolean;
+            capacity: number;
+            metadataBytes: number;
+            unmatchedFreeCalls: number;
+            unmatchedFreeUsable: number;
+            droppedRecords: number;
+            counterConsistent: boolean;
+            recordedUsable: number;
+            usableCounterDifference: number;
+            categories: Record<"other" | "image" | "texture" | "geometry" | "font" |
+                "audio" | "workerStack" | "staging" | "graphics", MemoryCategoryStats>;
+        };
         /** Bytes allocated by the QuickJS runtime, measured like `allocs` and part of it. */
         jsHeap: number;
         /** Current QuickJS allocation ceiling in bytes. Initially half of free RAM at runtime start; may be recalculated with `setNativeMemoryHeadroom()`. */
@@ -60,6 +87,72 @@ declare namespace System {
         /** Live JavaScript objects. */
         jsObjects: number;
     }
+
+    interface MemoryCategoryStats {
+        requested: number;
+        usable: number;
+        peakRequested: number;
+        peakUsable: number;
+        blocks: number;
+    }
+
+    interface GraphicsMemoryStats {
+        initialized: number;
+        total: number;
+        used: number;
+        free: number;
+        locked: number;
+        framebuffer: number;
+        depth: number;
+        texture: number;
+        clut: number;
+        targetEstimate: number;
+        largestBlock: number;
+        largestPageBlock: number;
+        freeIntervals: number;
+        nodes: number;
+        diagnosticsEnabled: number;
+        peakUsed: number;
+        evictions: number;
+        evictionsLastFrame: number;
+        uploadedBytesLastFrame: number;
+        /** Texture VRAM allocations whose CPU uploads have finished. */
+        residentTextures: number;
+        /** Texture VRAM allocations, including those with uploads pending. */
+        allocatedTextures: number;
+        allocationFailures: number;
+        queueCancellations: number;
+        linearRetirements: number;
+        macroblockRetirements: number;
+        queuedUploads: number;
+        residentPendingSurfaces: number;
+        residentPendingCpuPayload: number;
+        authoredGeneration: number;
+        authoredQwords: number;
+        pendingChannels: number;
+        owlDiagnosticsEnabled: number;
+        owlDmaWaitCalls: number;
+        owlFenceWaitCalls: number;
+        owlSubmitWaitCalls: number;
+        owlReuseWaitCalls: number;
+        owlFlushes: number;
+        owlPeakHalfQwords: number;
+        gsIdleCalls: number;
+        finishedFrames: number;
+        textureRetirementResources: number;
+        textureRetirementCpuPayload: number;
+        textureRetirementReady: number;
+        meshRetirementReferences: number;
+        meshPendingReferences: number;
+        meshRetirementCapacity: number;
+        fragmentation: number;
+        intervals: { start: number; size: number }[];
+        intervalsTruncated: boolean;
+        pendingGenerations: number[];
+    }
+
+    /** Allocator and upload snapshot. Eviction counters require MEMORY_DIAGNOSTICS=1. */
+    function getGraphicsMemoryStats(): GraphicsMemoryStats | null;
 
     /** EE CPU information returned by `getCPUInfo()`. */
     interface CPUInfo {

@@ -61,6 +61,33 @@ static JSValue screen_wait_vblank(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+static JSValue screen_set_flip_mode(JSContext *ctx, JSValueConst this_val, int argc,
+    JSValueConst *argv) {
+    if (!screen_argc(ctx, argc, 1, 1, "Screen.setFlipMode"))
+        return JS_EXCEPTION;
+    const char *name = JS_ToCString(ctx, argv[0]);
+    if (!name)
+        return JS_EXCEPTION;
+    AthenaScreenFlipMode mode = !strcmp(name, "sync") ? ATHENA_SCREEN_FLIP_SYNC :
+        !strcmp(name, "vblank-async") ? ATHENA_SCREEN_FLIP_VBLANK_ASYNC : -1;
+    JS_FreeCString(ctx, name);
+    switch (athena_screen_set_flip_mode(mode)) {
+        case ATHENA_SCREEN_OK: return JS_UNDEFINED;
+        case ATHENA_SCREEN_ERR_INVALID:
+            return JS_ThrowRangeError(ctx, "expected sync or vblank-async");
+        default:
+            return JS_ThrowInternalError(ctx, "Graphics service is not initialized");
+    }
+}
+
+static JSValue screen_wait_present(JSContext *ctx, JSValueConst this_val, int argc,
+    JSValueConst *argv) {
+    if (!screen_argc(ctx, argc, 0, 0, "Screen.waitPresent"))
+        return JS_EXCEPTION;
+    athena_screen_wait_present();
+    return JS_UNDEFINED;
+}
+
 static JSValue screen_set_vsync(JSContext *ctx, JSValueConst this_val,
     int argc, JSValueConst *argv) {
     if (!screen_argc(ctx, argc, 1, 1, "Screen.setVSync"))
@@ -349,6 +376,8 @@ static const JSCFunctionListEntry screen_funcs[] = {
     JS_CFUNC_DEF("flip", 0, screen_flip),
     JS_CFUNC_DEF("clear", 1, screen_clear),
     JS_CFUNC_DEF("waitVblankStart", 0, screen_wait_vblank),
+    JS_CFUNC_DEF("setFlipMode", 1, screen_set_flip_mode),
+    JS_CFUNC_DEF("waitPresent", 0, screen_wait_present),
     JS_CFUNC_DEF("setVSync", 1, screen_set_vsync),
     JS_CFUNC_DEF("setFrameCounter", 1, screen_set_frame_counter),
     JS_CFUNC_DEF("getMemoryStats", 1, screen_memory_stats),

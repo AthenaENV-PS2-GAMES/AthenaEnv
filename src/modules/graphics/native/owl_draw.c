@@ -462,6 +462,11 @@ void draw_tex_triangle_list(GSSURFACE* source, float x, float y, prim_tex_triang
 }
 
 void draw_tex_triangle_gouraud_list(GSSURFACE* source, float x, float y, prim_tex_gouraud_triangle *list, int list_size) {
+	draw_tex_triangle_gouraud_list_ex(source, x, y, list, list_size, COLOR_MODULATE);
+}
+
+void draw_tex_triangle_gouraud_list_ex(GSSURFACE *source, float x, float y,
+	prim_tex_gouraud_triangle *list, int list_size, eColorFunctions function) {
 	int capacity;
 	if (!source || !list || list_size <= 0)
 		return;
@@ -474,7 +479,7 @@ void draw_tex_triangle_gouraud_list(GSSURFACE* source, float x, float y, prim_te
 			int count = list_size - offset;
 			if (count > capacity)
 				count = capacity;
-			draw_tex_triangle_gouraud_list(source, x, y, list + offset, count);
+			draw_tex_triangle_gouraud_list_ex(source, x, y, list + offset, count, function);
 			offset += count;
 		}
 		return;
@@ -511,7 +516,7 @@ void draw_tex_triangle_gouraud_list(GSSURFACE* source, float x, float y, prim_te
 					  source->PSM,
 					  tw, th, 
 					  gsGlobal->PrimAlphaEnable, 
-					  COLOR_MODULATE,
+					  function,
 					  (source->VramClut & ~GRAPHICS_TRANSFER_REQUEST_MASK)/256,
 					  source->ClutPSM, 
 					  0, 0, 

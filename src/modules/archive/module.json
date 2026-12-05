@@ -8,7 +8,8 @@
   "default": true,
   "sources": [
     "native/archive.c",
-    "native/archive_job.c"
+    "native/archive_job.c",
+    "native/page_archive.c"
   ],
   "dependencies": {
     "modules": [

@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include <athena/graphics.h>
+#include <athena/page_archive.h>
 
 typedef enum AthenaImageStatus {
 	ATHENA_IMAGE_STATUS_QUEUED,
@@ -28,6 +29,9 @@ typedef struct AthenaImage {
 	char error_stage[16];
 	char error_message[96];
 	bool owns_surface;
+	bool borrowed_pixels;
+	void *pixel_owner;
+	void (*release_pixel_owner)(void *);
 	Color color;
 	float width;
 	float height;
@@ -80,6 +84,36 @@ AthenaImage *athena_image_create(const char *path, bool delayed);
 AthenaImage *athena_image_create_empty(bool delayed);
 int athena_image_load_path(AthenaImage *image, const char *path);
 AthenaImage *athena_image_wrap(GSSURFACE *surface, bool delayed);
+/*
+ * Main thread. T4 packs the low nibble first; T8 uses GS CSM1 palette order.
+ * CLUT entries are CT32 RGBA with GS alpha in 0..128. Both pointers must be
+ * 128-byte aligned. Pixel capacity includes padding to a 16-byte DMA unit.
+ * Failure leaves both buffers with the caller. On success they must stay
+ * alive and immutable until destroy, or until begin_update returns for edits
+ * in place. Destroy drains any DMA references before returning.
+ */
+AthenaImage *athena_image_create_indexed_borrowed(unsigned width, unsigned height,
+    unsigned bpp, void *pixels, size_t pixels_size, void *clut, size_t clut_size);
+/* Retires pending uploads and invalidates an unlocked borrowed image for editing. */
+bool athena_image_begin_update(AthenaImage *image);
+
+typedef struct AthenaImagePool AthenaImagePool;
+typedef struct {
+    unsigned slots, used, peak;
+    uint64_t failures;
+} AthenaImagePoolStats;
+
+/* Main thread. Reserve at startup. Every slot holds pixel_bytes + a CT32 CLUT. */
+AthenaImagePool *athena_image_pool_create(unsigned slots, size_t pixel_bytes);
+/* Returns false while images still own slots; retry after destroying them. */
+bool athena_image_pool_destroy(AthenaImagePool *pool);
+void athena_image_pool_stats(const AthenaImagePool *pool, AthenaImagePoolStats *out);
+/* Main thread. Fill surface->Mem/Clut before any draw, then destroy to return the slot. */
+AthenaImage *athena_image_pool_acquire(AthenaImagePool *pool, unsigned width,
+    unsigned height, unsigned bpp);
+/* Main thread. On failure the slot is returned to the pool. */
+AthenaPageResult athena_image_pool_decode_page(AthenaImagePool *pool, const void *data,
+    size_t size, AthenaImage **out);
 void athena_image_destroy(AthenaImage *image);
 bool athena_image_is_loaded(const AthenaImage *image);
 void athena_image_refresh_status(AthenaImage *image);
@@ -112,11 +146,14 @@ void athena_image_draw_quad(AthenaImage *image, const float x[4], const float y[
 /* Textured Gouraud triangles in one packet per chunk, through the 2D view:
  * rotated sprites and particles without a packet per quad. */
 void athena_image_draw_triangles(AthenaImage *image, prim_tex_gouraud_triangle *list, int count);
+/* Applies the GS texture function to every packet of this draw. */
+void athena_image_draw_triangles_ex(AthenaImage *image, prim_tex_gouraud_triangle *list,
+    int count, eColorFunctions function);
 bool athena_image_lock(AthenaImage *image);
 /*
  * Main thread only: makes a loaded image resident in VRAM now, and locks it
- * when `lock` is set. On failure the pixels are released and the image is
- * marked failed at the "upload" stage.
+ * when `lock` is set. On failure the image is marked failed at the "upload"
+ * stage. Owned pixels are freed; a borrowed owner stays attached until destroy.
  */
 int athena_image_upload(AthenaImage *image, bool lock);
 bool athena_image_unlock(AthenaImage *image);

@@ -51,6 +51,9 @@ void athena_set_tw_th(const GSSURFACE *Texture, int *tw, int *th)
 }
 
 static bool vsync = true;
+static bool async_flip;
+static bool async_submitted;
+static volatile int pending_framebuffer = -1;
 static bool perf = false;
 static int vsync_sema_id = -1;
 static int vsync_handler_id = -1;
@@ -791,6 +794,11 @@ static void switchFlipScreenFunction();
 static int vsync_handler(int cause)
 {
    (void)cause;
+   int framebuffer = pending_framebuffer;
+   if (framebuffer >= 0 && GS_CSR_FINISH) {
+      GS_SET_DISPFB2(framebuffer, gsGlobal->Width / 64, gsGlobal->PSM, 0, 0);
+      pending_framebuffer = -1;
+   }
    vblank_count++;
    iSignalSema(vsync_sema_id);
 
@@ -802,7 +810,31 @@ uint32_t graphicVblankCount(void) {
 	return vblank_count;
 }
 
+void graphics_wait_vblank_pending(void)
+{
+	while (pending_framebuffer >= 0)
+		WaitSema(vsync_sema_id);
+}
+
+void graphics_wait_present(void)
+{
+	if (!async_submitted)
+		return;
+	graphics_wait_vblank_pending();
+	async_submitted = false;
+	graphics_finish_wait();
+	graphics_frame_finished();
+}
+
+void graphics_set_async_flip(bool enabled)
+{
+	graphics_wait_present();
+	async_flip = enabled;
+	switchFlipScreenFunction();
+}
+
 void setVSync(bool vsync_flag){
+	graphics_wait_present();
 	vsync = vsync_flag;
 	switchFlipScreenFunction();
 }
@@ -1038,8 +1070,38 @@ static void flipScreenDoubleBufferingPerfNoVSync()
 
 //////////////////////////////////////////////////////////////////////////////////////////////
 
+static void flip_screen_async(void)
+{
+	graphics_wait_present();
+
+	/* Order all GIF paths before FINISH. The vblank ISR leaves the frame
+	 * queued if rasterization is still in progress. */
+	owl_packet *packet = owl_query_packet(CHANNEL_VIF1, 1);
+	owl_add_cnt_tag(packet, 0, owl_vif_code_double(
+		VIF_CODE(0, 0, VIF_FLUSHA, 0), VIF_CODE(0, 0, VIF_NOP, 0)));
+	set_finish();
+	owl_flush_packet();
+
+	int framebuffer = gsGlobal->ScreenBuffer[gsGlobal->ActiveBuffer & 1] / 8192;
+	gsGlobal->ActiveBuffer ^= 1;
+	gsGlobal->FirstFrame = GS_SETTING_OFF;
+	setactive(gsGlobal);
+	async_submitted = true;
+	pending_framebuffer = framebuffer;
+
+	texture_manager_nextFrame(gsGlobal);
+	if (perf)
+		processFrameCounter();
+}
+
 static void switchFlipScreenFunction()
 {
+	if (!gsGlobal)
+		return;
+	if (async_flip && vsync && gsGlobal->DoubleBuffering && vsync_handler_id >= 0) {
+		flipScreen = flip_screen_async;
+		return;
+	}
 	{
 		if (vsync) {
 			if (gsGlobal->DoubleBuffering == GS_SETTING_OFF) {
@@ -1245,11 +1307,7 @@ static void set_buffer_attributes(GSCONTEXT *gsGlobal)
 
 void init_screen(GSCONTEXT *gsGlobal)
 {
-	int	size = 18;
-
-	if((gsGlobal->Dithering == GS_SETTING_ON) &&
-	   ((gsGlobal->PSM == GS_PSM_CT16) || (gsGlobal->PSM == GS_PSM_CT16S)))
-		size++;
+	int size = 19;
 
     set_buffer_attributes(gsGlobal);
 
@@ -1383,9 +1441,8 @@ void init_screen(GSCONTEXT *gsGlobal)
 
 	owl_add_tag(packet, GS_TEXA, GS_SETREG_TEXA(0x80, 0, 0x80));
 
-	if((gsGlobal->Dithering == GS_SETTING_ON) && ((gsGlobal->PSM == GS_PSM_CT16) || (gsGlobal->PSM == GS_PSM_CT16S))) {
-		owl_add_tag(packet, GS_DTHE, 1);
-	}
+	gs_reg_cache[GS_CACHE_DTHE] = gsGlobal->Dithering == GS_SETTING_ON;
+	owl_add_tag(packet, GS_DTHE, gs_reg_cache[GS_CACHE_DTHE]);
 
 	owl_flush_packet();
 
@@ -1533,6 +1590,7 @@ fail:
 }
 
 int setVideoMode(s16 mode, int width, int height, int psm, s16 interlace, s16 field, bool zbuffering, int psmz, bool double_buffering, uint8_t pass_count) {
+    graphics_wait_present();
     if(draw_buffer.Width) graphics_wait_idle();
 	gsGlobal->Mode = mode;
 	gsGlobal->Width = width;
@@ -1546,7 +1604,8 @@ int setVideoMode(s16 mode, int width, int height, int psm, s16 interlace, s16 fi
 
 	gsGlobal->ZBuffering = zbuffering;
 	gsGlobal->DoubleBuffering = double_buffering;
-	gsGlobal->Dithering = GS_SETTING_OFF;
+	gsGlobal->Dithering = (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S)
+		? GS_SETTING_ON : GS_SETTING_OFF;
 
 	gsGlobal->Interlace = interlace;
 	gsGlobal->Field = field;

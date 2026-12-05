@@ -54,6 +54,7 @@ struct SVramBlock {
 #if ATHENA_MEMORY_DIAGNOSTICS
 static unsigned vram_peak;
 static uint64_t vram_evictions, vram_failures, queue_cancellations;
+static uint64_t frame_evictions, evictions_last_frame;
 static uint64_t linear_retirements, macroblock_retirements;
 #define VRAM_COUNT(field) (++field)
 #define VRAM_PEAK() do { unsigned live=texture_manager_used_memory(); if(live>vram_peak) vram_peak=live; } while(0)
@@ -1072,8 +1073,14 @@ void texture_manager_nextFrame(GSCONTEXT * gsGlobal)
 {
 	struct SVramBlock * block;
 
+	int interrupts = DIntr();
 	uploaded_bytes_last = uploaded_bytes;
 	uploaded_bytes = 0;
+	if (interrupts) EIntr();
+#if ATHENA_MEMORY_DIAGNOSTICS
+	evictions_last_frame = vram_evictions - frame_evictions;
+	frame_evictions = vram_evictions;
+#endif
 
 	// Register use count
 	for(block = __head; block != NULL; block = block->pNext) {
@@ -1090,9 +1097,11 @@ void texture_manager_stats_read(AthenaVramStats *out)
     memset(out,0,sizeof(*out));
     out->total=4u*1024u*1024u;
     out->initialized=__head!=NULL;
+    out->uploaded_bytes_last_frame = uploaded_bytes_last;
 #if ATHENA_MEMORY_DIAGNOSTICS
     out->diagnostics_enabled=1; out->peak_used=vram_peak;
     out->evictions=vram_evictions; out->allocation_failures=vram_failures;
+    out->evictions_last_frame = evictions_last_frame;
     out->queue_cancellations=queue_cancellations;
     out->linear_retirements=linear_retirements;
     out->macroblock_retirements=macroblock_retirements;
@@ -1110,6 +1119,9 @@ void texture_manager_stats_read(AthenaVramStats *out)
                 out->intervals[out->interval_count++]=(AthenaVramInterval){b->iStart,b->iSize};
             continue;
         }
+        bool pending = (t->Vram | t->VramClut) & TRANSFER_REQUEST_MASK;
+        pending |= t->UploadGeneration &&
+            (t->Macroblock || !owl_generation_read(t->UploadGeneration));
         out->used+=b->iSize;
         if(b->bLocked) out->locked+=b->iSize;
         if(t==main_screen_buffer[DRAW_BUFFER]||t==main_screen_buffer[DISPLAY_BUFFER])
@@ -1123,9 +1135,13 @@ void texture_manager_stats_read(AthenaVramStats *out)
             if(c>b->iSize) c=0;
             out->clut+=c;
             if(!t->Mem && t->PageAligned) out->target+=b->iSize-c;
-            else out->texture+=b->iSize-c;
+            else {
+                out->texture += b->iSize - c;
+                out->allocated_textures++;
+                out->resident_textures += !pending;
+            }
         }
-        if(t->UploadGeneration && (t->Macroblock||!owl_generation_read(t->UploadGeneration))) {
+        if(pending) {
             out->pending_surfaces++;
             void *pointers[2]={t->Mem,t->Clut};
             for(unsigned i=0;i<2;i++) {
