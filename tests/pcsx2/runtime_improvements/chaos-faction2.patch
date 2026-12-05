@@ -1048,16 +1048,27 @@ diff --git a/tools/build_runtime.py b/tools/build_runtime.py
  # GC accounting (FlashStage.allocStats gcCount/gcMs): automatic cycle collections run inside whatever script
  # allocates, so they show up as 40+ ms spikes in unrelated handlers.
 
-@@ -80,7 +50,7 @@
+@@ -78,9 +48,10 @@
+ # Sound effects from one pack (tools/build_sfxpack.py): a path 'sfx.pak#<offset>#<size>' reads that range from the
+ # pack, kept open. Opening each .adp from the ISO read the audio directory again plus a seek (~160 ms mid-match).
  ENGINE_PATCHES.append(('src/modules/sound/native/sound_sfx.c',
-     """static int sfx_read_file(const char *path, uint8_t **out, int *out_size, char *detail,
+-    """static int sfx_read_file(const char *path, uint8_t **out, int *out_size, char *detail,
++    """static int sfx_read_file(const char *path, int fd, uint32_t start, uint32_t length,
++    uint8_t **out, int *out_size, char *detail,
      size_t detail_size) {
 -    FILE *file = fopen(path, "rb");""",
 +    bool optical = athena_disc_io_path(path);""",
      """static FILE *cf2_sfx_pack;
  static char cf2_sfx_pack_name[256];
  void cf2_cd_lock(void);
-@@ -168,7 +138,7 @@
+@@ -163,12 +134,13 @@
+     return ATHENA_SOUND_ERR_READ;
+ }
+
+-static int sfx_read_file(const char *path, uint8_t **out, int *out_size, char *detail,
++static int sfx_read_file(const char *path, int fd, uint32_t start, uint32_t length,
++    uint8_t **out, int *out_size, char *detail,
+     size_t detail_size) {
      const char *cf2_hash = strchr(path, '#');
      if (cf2_hash)
          return cf2_sfx_pack_read(path, cf2_hash, out, out_size);
@@ -1066,7 +1077,7 @@ diff --git a/tools/build_runtime.py b/tools/build_runtime.py
  # Music streams (WAV 22050 Hz, played as is) read the file one 4 KB block at a time: ~22 disc reads a second, and a
  # page or sound read from the disc mid-match ping-ponged the drive head between the files (one seek per 2 KB
  # sector; a 34 KB page took 0.4-4 s from the ISO). WAV data is now read through a 32 KB buffer (0.37 s of music).
-@@ -200,6 +170,17 @@
+@@ -200,6 +172,17 @@
  void cf2_cd_unlock(void) {
      if (cf2_cd_sema >= 0)
          SignalSema(cf2_cd_sema);
@@ -1084,7 +1095,7 @@ diff --git a/tools/build_runtime.py b/tools/build_runtime.py
  }
 
  #define CF2_SB_SIZE 32768
-@@ -571,22 +552,24 @@
+@@ -571,22 +554,24 @@
 
  /* libvorbisfile reads through the stream's descriptor too. */"""))
  ENGINE_PATCHES.append(('src/modules/sound/native/sound_stream.c',
@@ -1123,7 +1134,7 @@ diff --git a/tools/build_runtime.py b/tools/build_runtime.py
  # Function source text is kept per compiled function only for Function.prototype.toString, and nested functions
  # repeat their parents' text: the translated scripts (game/as2.js, functions nested in frame functions) held
  # megabytes the page cache needs. AS2 never shows function source (String(f) is "[type Function]"); line numbers
-@@ -599,17 +582,6 @@
+@@ -599,17 +584,6 @@
          b->debug.source = NULL;
          b->debug.source_len = 0;
      }"""))
@@ -1141,7 +1152,7 @@ diff --git a/tools/build_runtime.py b/tools/build_runtime.py
  # QuickJS float32 values: Athena computes int/float32 (and int + double) arithmetic in single precision on the EE
  # FPU, which has no NaN or Infinity (exponent 255 is an ordinary number: 300 + NaN gave 3.40282e38). AS2 relies on
  # both (undefined arithmetic is NaN and is ignored by _x/_y; min/max start at Infinity): the camera's first frame
-@@ -709,7 +681,7 @@
+@@ -709,7 +683,7 @@
          shutil.copy2(source,build/source.name)
      shutil.copy2(args.athena/'catalog.json',build/'catalog.json')
      (build/'bin').mkdir(exist_ok=True)
@@ -1150,7 +1161,7 @@ diff --git a/tools/build_runtime.py b/tools/build_runtime.py
          target=build/name
          text=target.read_text()
          if text.count(old)!=1: raise SystemExit('engine patch does not apply to '+name)
-@@ -723,7 +695,7 @@
+@@ -723,7 +697,7 @@
      image=json.loads(subprocess.check_output([args.engine,'image','inspect',args.image],text=True))[0]
      (ROOT/'analysis').mkdir(exist_ok=True)
      if args.native:
