@@ -267,6 +267,48 @@ static void pages(void)
     athena_image_destroy(partial);
     athena_image_destroy(whole);
     report("partial-upload", pass);
+
+    /*
+     * A VRAM copy whose source holds only some bands: the copy must first
+     * send the rows it reads (one run, bands 15-20 for rows [256, 320)), so
+     * the copied block (right) matches the same rows drawn from the source
+     * (left), and a destination with partial upload ends up whole.
+     */
+    AthenaImage *source = athena_image_pool_acquire(pool, 512, 512, 8);
+    AthenaImage *target = athena_image_pool_acquire(pool, 512, 64, 8);
+    pass = source && target;
+    if (pass) {
+        uint8_t *px = (uint8_t *)source->surface->Mem;
+        uint32_t *clut = source->surface->Clut;
+        for (unsigned y = 0; y < 512; y++)
+            for (unsigned x = 0; x < 512; x++)
+                px[y * 512 + x] = (uint8_t)((y / 16) * 8 + x / 64 + ((x / 16) & 1) * 128);
+        for (unsigned i = 0; i < 256; i++)
+            clut[i] = 0x80000000u | ((i * 29) & 0xff) << 16 | ((i * 97) & 0xff) << 8 | ((i * 53) & 0xff);
+        memset(target->surface->Mem, 0, 512 * 64);
+        memcpy(target->surface->Clut, clut, 1024);
+        athena_image_draw(source, 40, 60, 256, 32, 0, 32, 512, 64, 0, 0x80808080);
+        athena_image_draw(target, 340, 60, 256, 16, 0, 0, 512, 32, 0, 0x80808080);
+        flipScreen();
+        AthenaVramStats vram;
+        texture_manager_stats_read(&vram);
+        uint64_t runs = vram.partial_runs;
+        pass &= athena_image_copy_vram_block(source, 0, 256, target, 0, 0);
+        texture_manager_stats_read(&vram);
+        unsigned copy_runs = (unsigned)(vram.partial_runs - runs);
+        evidence("ATHENA_IMPROVEMENTS PARTIAL_COPY runs=%u\n", copy_runs);
+        pass &= copy_runs == 2;
+        evidence("ATHENA_IMPROVEMENTS PARTIAL_COPY_SCREEN\n");
+        for (int frame = 0; frame < 60; frame++) {
+            clearScreen(0x80101010);
+            athena_image_draw(source, 40, 60, 256, 64, 0, 256, 512, 320, 0, 0x80808080);
+            athena_image_draw(target, 340, 60, 256, 64, 0, 0, 512, 64, 0, 0x80808080);
+            flipScreen();
+        }
+    }
+    athena_image_destroy(source);
+    athena_image_destroy(target);
+    report("partial-copy", pass);
 done:
     if (pool && !athena_image_pool_destroy(pool))
         report("pool-destroy", false);
@@ -456,6 +498,24 @@ static void audio(void)
     report("sfx-file-range", packed_plays && !memory.ee_bytes &&
         !truncated && result == ATHENA_SOUND_ERR_READ);
     athena_sfx_destroy(truncated);
+}
+
+/* Pad-absent run: on a console the pad that launched the ELF is still in
+ * the port, so give 10 s to unplug it before padman starts. */
+static void unplug_prompt(void)
+{
+    AthenaFont *font = athena_font_load_ex(NULL, 16, NULL);
+    evidence("ATHENA_IMPROVEMENTS UNPLUG_WAIT\n");
+    for (int frame = 0; frame < 600; frame++) {
+        clearScreen(0x80803020);
+        if (font) {
+            char line[64];
+            snprintf(line, sizeof(line), "DESCONECTE O CONTROLE: %d s", (600 - frame + 59) / 60);
+            athena_font_print(font, 32, 200, line);
+        }
+        flipScreen();
+    }
+    athena_font_destroy(font);
 }
 
 static void readiness(void)
@@ -682,6 +742,8 @@ int athena_main(int argc, char **argv)
     log_file = fopen(path, "w");
     graphics_service_init();
     athena_disc_io_set_enabled(disc_lock != 0);
+    if (pad_expected == 2)
+        unplug_prompt();
     readiness();
     fragmentation();
     pages();

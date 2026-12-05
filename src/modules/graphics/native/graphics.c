@@ -458,6 +458,22 @@ int graphics_surface_copy_block(
 		(uint32_t)source_y + destination->Height > source->Height)
 		return GRAPHICS_BIND_ERROR;
 
+	/*
+	 * A PartialUpload surface may hold only some bands. The source sends the
+	 * rows the copy reads, and the destination all of its rows, so a later
+	 * band upload cannot overwrite what the copy wrote. Both binds queue in
+	 * the VIF1 stream ahead of the copy.
+	 */
+	if (source->PartialUpload &&
+		texture_manager_bind_rows(gsGlobal, source, true, source_y,
+			source_y + (int)destination->Height) == GRAPHICS_BIND_ERROR)
+		return GRAPHICS_BIND_ERROR;
+	if (destination->PartialUpload &&
+		texture_manager_bind_rows(gsGlobal, destination, true, 0, 0) == GRAPHICS_BIND_ERROR)
+		return GRAPHICS_BIND_ERROR;
+	if (source->Vram == 0 || destination->Vram == 0)
+		return GRAPHICS_BIND_ERROR;
+
 	gs_copy_block(source, source_x, source_y, destination,
 		destination_x, destination_y);
 	return 0;

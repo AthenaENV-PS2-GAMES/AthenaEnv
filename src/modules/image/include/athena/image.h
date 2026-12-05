@@ -161,8 +161,9 @@ bool athena_image_lock(AthenaImage *image);
  * Main thread. With partial upload on, a draw sends to VRAM only the bands of
  * rows it samples, and later draws send the bands still missing: atlases with
  * many sprites per texture upload a fraction of each page. For textures the
- * GS only samples (never a render target or copy destination) and draws with
- * V inside the image. Lock and upload still make the whole image resident.
+ * GS only samples (never a render target) and draws with V inside the
+ * image. athena_image_copy_vram_block() first sends the rows it reads and a
+ * partial destination whole. Lock and upload still make the whole image resident.
  * Changing it drops the image's VRAM copy. Returns false for no image.
  */
 bool athena_image_set_partial_upload(AthenaImage *image, bool on);
