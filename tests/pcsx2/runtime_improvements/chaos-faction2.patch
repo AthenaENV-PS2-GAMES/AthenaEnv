@@ -820,7 +820,7 @@ diff --git a/native/app/pages.c b/native/app/pages.c
          if (px) px_free(px);
          free(cl);
          return -1;
-@@ -267,6 +243,20 @@
+@@ -267,6 +243,26 @@
      return 1;
  }
 
@@ -830,7 +830,13 @@ diff --git a/native/app/pages.c b/native/app/pages.c
 +    const void *data = packed_read(page, &size);
 +    if (!data) return 0;
 +    uint32_t start = cf2_now_ms();
-+    AthenaPageResult result = athena_image_pool_decode_page(page_pool, data, size, out);
++    /* Full pages share the boot-time slots; smaller ones take their own heap block, as before the engine pool. */
++    AthenaPackedPage info;
++    AthenaPageResult result = athena_packed_page_parse(data, size, &info);
++    if (result == ATHENA_PAGE_OK)
++        result = info.pixel_bytes == PAGE_BYTES
++            ? athena_image_pool_decode_page(page_pool, data, size, out)
++            : athena_image_decode_page(data, size, out);
 +    pio.unpack_ms += cf2_now_ms() - start;
 +    if (result != ATHENA_PAGE_OK) return result == ATHENA_PAGE_MEMORY ? -1 : 0;
 +    (*out)->surface->Filter = GS_FILTER_LINEAR;
@@ -841,7 +847,7 @@ diff --git a/native/app/pages.c b/native/app/pages.c
  static void drop_page(uint32_t p) {
      fs_page_img[p] = NULL;
      image_free(images[p]);
-@@ -279,7 +269,7 @@
+@@ -279,7 +275,7 @@
      if (wait > 240) wait = 240;
      page_backoff[p] = wait;
      page_retry[p] = render_frame + wait;
@@ -850,7 +856,7 @@ diff --git a/native/app/pages.c b/native/app/pages.c
      return NULL;
  }
 
-@@ -376,7 +366,6 @@
+@@ -376,7 +372,6 @@
              for (uint32_t i = 1; i < nw; i++)
                  for (uint32_t j = i; j > 0 && want[j - 1] > want[j]; j--) { int32_t t = want[j]; want[j] = want[j - 1]; want[j - 1] = t; }
              for (uint32_t i = 0; i < nw; i++) {
@@ -858,7 +864,7 @@ diff --git a/native/app/pages.c b/native/app/pages.c
                  uint32_t sz;
                  if (packed_find((uint32_t)want[i]) < 0 && packed_read((uint32_t)want[i], &sz)) pages++;
              }
-@@ -386,7 +375,7 @@
+@@ -386,7 +381,7 @@
          V extra = rt_get(set, rt_atomz("extra"));
          if (extra.tag == V_OBJ) sounds += audio_warm_sounds(extra, 1);
          audio_warm_music(g->s);
@@ -867,7 +873,7 @@ diff --git a/native/app/pages.c b/native/app/pages.c
                 (unsigned)(packed_total >> 10), (unsigned)free_memory());
      }
  }
-@@ -421,24 +410,14 @@
+@@ -421,24 +416,14 @@
 
  static void cap_pages(void) {
      uint32_t loaded = pages_loaded;
@@ -894,7 +900,7 @@ diff --git a/native/app/pages.c b/native/app/pages.c
  }
 
  int evict_pages(uint32_t idle) {
-@@ -458,7 +437,7 @@
+@@ -458,7 +443,7 @@
          quads = fs_core_render(root, &m);
      }
      for (uint32_t p = 0; p < n_pages; p++) if (page_used[p]) page_last[p] = render_frame;
@@ -903,7 +909,7 @@ diff --git a/native/app/pages.c b/native/app/pages.c
      if (page_max < PAGE_MAX && render_frame - page_fail_frame > 300 && (render_frame & 63) == 0) page_max++;
      cap_pages();
      return quads;
-@@ -472,7 +451,13 @@
+@@ -472,7 +457,13 @@
          *miss += page_missing[p] != 0;
          *retry += page_retry[p] > render_frame;
      }
@@ -917,7 +923,7 @@ diff --git a/native/app/pages.c b/native/app/pages.c
  }
  uint32_t packed_kb(void) { return packed_total >> 10; }
  uint32_t pages_resident(void) { return pages_loaded; }
-@@ -480,6 +465,10 @@
+@@ -480,6 +471,10 @@
  /* pages.txt: one page name per line (lib.pages) */
  int pages_init(const char *base) {
      base_dir = base;

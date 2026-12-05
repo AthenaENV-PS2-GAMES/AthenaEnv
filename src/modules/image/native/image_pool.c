@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <athena/graphics.h>
 #include <athena/image.h>
 
 #if ATHENA_MEMORY_DIAGNOSTICS
@@ -103,6 +104,18 @@ AthenaImage *athena_image_pool_acquire(AthenaImagePool *pool, unsigned width,
     return NULL;
 }
 
+static AthenaPageResult decode_into(AthenaImage *image, const AthenaPackedPage *page)
+{
+    AthenaPageResult result = athena_lz4_decode(page->compressed, page->compressed_bytes,
+        image->surface->Mem, page->pixel_bytes);
+    if (result != ATHENA_PAGE_OK)
+        return result;
+    size_t padded_bytes = (page->pixel_bytes + 15) & ~(size_t)15;
+    memset((uint8_t *)image->surface->Mem + page->pixel_bytes, 0, padded_bytes - page->pixel_bytes);
+    memcpy(image->surface->Clut, page->clut, page->clut_bytes);
+    return ATHENA_PAGE_OK;
+}
+
 AthenaPageResult athena_image_pool_decode_page(AthenaImagePool *pool, const void *data,
     size_t size, AthenaImage **out)
 {
@@ -117,15 +130,54 @@ AthenaPageResult athena_image_pool_decode_page(AthenaImagePool *pool, const void
     if (!image)
         return ATHENA_PAGE_MEMORY;
 
-    result = athena_lz4_decode(page.compressed, page.compressed_bytes,
-        image->surface->Mem, page.pixel_bytes);
+    result = decode_into(image, &page);
     if (result != ATHENA_PAGE_OK) {
         athena_image_destroy(image);
         return result;
     }
-    size_t padded_bytes = (page.pixel_bytes + 15) & ~(size_t)15;
-    memset((uint8_t *)image->surface->Mem + page.pixel_bytes, 0, padded_bytes - page.pixel_bytes);
-    memcpy(image->surface->Clut, page.clut, page.clut_bytes);
+    *out = image;
+    return ATHENA_PAGE_OK;
+}
+
+static void release_heap_page(void *owner)
+{
+    free(owner);
+}
+
+AthenaPageResult athena_image_decode_page(const void *data, size_t size, AthenaImage **out)
+{
+    if (!out)
+        return ATHENA_PAGE_RANGE;
+    *out = NULL;
+    AthenaPackedPage page;
+    AthenaPageResult result = athena_packed_page_parse(data, size, &page);
+    if (result != ATHENA_PAGE_OK)
+        return result;
+
+    size_t surface_bytes = athena_surface_size(page.width, page.height,
+        page.bpp == 4 ? GS_PSM_T4 : GS_PSM_T8);
+    if (surface_bytes < page.pixel_bytes)
+        surface_bytes = page.pixel_bytes;
+    size_t pixel_bytes = (surface_bytes + 127) & ~(size_t)127;
+    size_t clut_bytes = page.bpp == 4 ? 64 : CLUT_BYTES;
+    uint8_t *storage = memalign(128, pixel_bytes + clut_bytes);
+    if (!storage)
+        return ATHENA_PAGE_MEMORY;
+    memset(storage + page.pixel_bytes, 0, pixel_bytes - page.pixel_bytes);
+    AthenaImage *image = athena_image_create_indexed_borrowed(page.width, page.height, page.bpp,
+        storage, pixel_bytes, storage + pixel_bytes, clut_bytes);
+    if (!image) {
+        free(storage);
+        return ATHENA_PAGE_FORMAT;
+    }
+    image->pixel_owner = storage;
+    image->release_pixel_owner = release_heap_page;
+
+    result = decode_into(image, &page);
+    if (result != ATHENA_PAGE_OK) {
+        athena_image_destroy(image);
+        return result;
+    }
     *out = image;
     return ATHENA_PAGE_OK;
 }

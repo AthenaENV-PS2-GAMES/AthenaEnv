@@ -106,6 +106,36 @@ static void pages(void)
         athena_image_destroy(image);
     }
     free(data);
+    data = NULL;
+
+    /* Heap pages beside the pool: same pixels as the pool decode, block returned on destroy. */
+    bool heap_pass = true;
+    size_t heap_before = mallinfo().uordblks;
+    for (unsigned entry = 0; entry < 2; entry++) {
+        AthenaImage *heap = NULL, *reference = NULL;
+        status = athena_page_archive_read(archive, entry, &data, &size);
+        if (status == ATHENA_PAGE_OK)
+            status = athena_image_decode_page(data, size, &heap);
+        if (status == ATHENA_PAGE_OK)
+            status = athena_image_pool_decode_page(pool, data, size, &reference);
+        size_t bytes = entry ? PAGE_BYTES / 2 : PAGE_BYTES, clut = entry ? 64 : 1024;
+        heap_pass &= status == ATHENA_PAGE_OK && heap && reference &&
+            ((uintptr_t)heap->surface->Mem & 127) == 0 &&
+            !memcmp(reference->surface->Mem, heap->surface->Mem, bytes) &&
+            !memcmp(reference->surface->Clut, heap->surface->Clut, clut);
+        if (heap)
+            athena_image_draw(heap, 256, 0, 128, 128, 0, 0, 512, 512, 0, 0x80808080);
+        flipScreen();
+        athena_image_destroy(reference);
+        athena_image_destroy(heap);
+        free(data);
+        data = NULL;
+    }
+    AthenaImage *rejected = (AthenaImage *)1;
+    heap_pass &= athena_image_decode_page("ATPG", 4, &rejected) == ATHENA_PAGE_FORMAT && !rejected;
+    size_t heap_after = mallinfo().uordblks;
+    evidence("ATHENA_IMPROVEMENTS HEAP_PAGE before=%u after=%u\n", (unsigned)heap_before, (unsigned)heap_after);
+    report("pack-heap", heap_pass && heap_after <= heap_before + 4096);
 
     AthenaImage *pressure[12] = {0};
     bool pass = true;

@@ -114,6 +114,12 @@ AthenaImage *athena_image_pool_acquire(AthenaImagePool *pool, unsigned width,
 /* Main thread. On failure the slot is returned to the pool. */
 AthenaPageResult athena_image_pool_decode_page(AthenaImagePool *pool, const void *data,
     size_t size, AthenaImage **out);
+/*
+ * Main thread. Decodes a page record into one heap block owned by the image
+ * and freed by destroy: for pages smaller than the pool's slots, or a pool
+ * fallback. Fails with ATHENA_PAGE_MEMORY when that block cannot be reserved.
+ */
+AthenaPageResult athena_image_decode_page(const void *data, size_t size, AthenaImage **out);
 void athena_image_destroy(AthenaImage *image);
 bool athena_image_is_loaded(const AthenaImage *image);
 void athena_image_refresh_status(AthenaImage *image);
