@@ -32,5 +32,6 @@
       "-lpng"
     ]
   },
+  "native": { "quiesce": "graphics_wait_present" },
   "types": null
 }

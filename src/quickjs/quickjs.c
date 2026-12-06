@@ -51884,6 +51884,12 @@ static JSValue js_array_buffer_get_byteLength(JSContext *ctx,
     return JS_NewUint32(ctx, abuf->byte_length);
 }
 
+void *JS_GetArrayBufferOwner(JSValueConst obj, JSFreeArrayBufferDataFunc *free_func)
+{
+    JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
+    return abuf && !abuf->detached && abuf->free_func == free_func ? abuf->opaque : NULL;
+}
+
 void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
 {
     JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
@@ -51893,6 +51899,8 @@ void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
         return;
     if (abuf->free_func)
         abuf->free_func(ctx->rt, abuf->opaque, abuf->data);
+    abuf->free_func = NULL;
+    abuf->opaque = NULL;
     abuf->data = NULL;
     abuf->byte_length = 0;
     abuf->detached = TRUE;

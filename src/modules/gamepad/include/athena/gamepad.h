@@ -79,6 +79,10 @@ AthenaGamepadResult athena_gamepad_core_update(void);
  */
 uint16_t athena_gamepad_core_peek(int port);
 
+/* Snapshot for a loading screen: true once slot 0 has completed its
+ * native pad configuration. Call core_update while waiting, with a timeout
+ * for disconnected controllers. Main thread only. */
+bool athena_gamepad_core_port_ready(int port);
 /* Selects the optional drivers; takes effect on the next update. */
 void athena_gamepad_core_set_drivers(AthenaGamepadDrivers enabled);
 AthenaGamepadDrivers athena_gamepad_core_drivers_enabled(void);

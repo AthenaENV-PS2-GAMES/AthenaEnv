@@ -81,6 +81,10 @@ struct gsSurface
 	uint32_t Height;		///< Height of the Texture
 	uint8_t	PSM;		///< Pixel Storage Method (Color Format)
 	uint8_t	ClutPSM;	///< CLUT Pixel Storage Method (Color Format)
+	/* Opt-in: upload only the bands of rows the draws sample (see
+	 * graphics_surface_bind_rows). Only for linear textures that are sampled,
+	 * never written by the GS, and drawn with V inside [0, Height]. */
+	uint8_t	PartialUpload;
 	uint32_t	TBW;		///< Texture Base Width
 	uint32_t *Mem;		///< EE Memory Pointer
 	uint32_t *Clut;		///< EE CLUT Memory Pointer
@@ -106,6 +110,10 @@ int graphics_surface_init(GSSURFACE *surface);
 void graphics_surface_release(GSSURFACE *surface);
 int graphics_surface_bind(GSSURFACE *surface, bool async);
 int graphics_surface_bind_sync(GSSURFACE *surface);
+/* As graphics_surface_bind, for a draw that samples rows [v0, v1) only: a
+ * surface with PartialUpload uploads just the bands those rows (plus one row
+ * of filter margin) fall in. Any other surface binds whole. */
+int graphics_surface_bind_rows(GSSURFACE *surface, bool async, float v0, float v1);
 int graphics_surface_lock_and_bind(GSSURFACE *surface, bool async);
 int graphics_surface_lock(GSSURFACE *surface);
 int graphics_surface_unlock(GSSURFACE *surface);
@@ -557,6 +565,8 @@ void draw_triangle_gouraud_list(float x, float y, prim_gouraud_triangle *list, i
 void draw_tex_triangle_list(GSSURFACE* source, float x, float y, prim_tex_triangle *list, int list_size);
 
 void draw_tex_triangle_gouraud_list(GSSURFACE* source, float x, float y, prim_tex_gouraud_triangle *list, int list_size);
+void draw_tex_triangle_gouraud_list_ex(GSSURFACE *source, float x, float y,
+    prim_tex_gouraud_triangle *list, int list_size, eColorFunctions function);
 
 void draw_image_list(GSSURFACE* source, float x, float y, prim_tex_sprite *list, int list_size);
 

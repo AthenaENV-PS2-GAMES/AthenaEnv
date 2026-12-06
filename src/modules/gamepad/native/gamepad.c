@@ -405,6 +405,14 @@ static void gamepad_poll_pad(GamepadDevice *d) {
 
     if (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1) {
         /*
+         * On a console padman reports an empty port as FINDCTP1, with the
+         * digital mode id 4 (PCSX2 reports it disconnected). A controller
+         * passes through FINDCTP1 to STABLE, so only STABLE makes a new
+         * device; one already connected keeps FINDCTP1 as connected.
+         */
+        if (!d->connected && state != PAD_STATE_STABLE)
+            return;
+        /*
          * Configuration starts on the next update, once the pad is bound to a
          * player and has received that player's mode preference.
          */
@@ -568,6 +576,14 @@ AthenaGamepadResult athena_gamepad_core_init(void) {
     gamepad_updates = 0;
     dbgprintf("[Gamepad] ready\n");
     return ATHENA_GAMEPAD_OK;
+}
+
+bool athena_gamepad_core_port_ready(int port) {
+    if (!gamepad_initialized || port < 0 || port >= GAMEPAD_PORTS)
+        return false;
+    const GamepadDevice *device = &gamepad_devices[gamepad_port_device(port, 0)];
+    return device->open && device->connected && device->phase == GAMEPAD_PHASE_READY &&
+        device->pending == GAMEPAD_PENDING_NONE;
 }
 
 uint16_t athena_gamepad_core_peek(int port) {

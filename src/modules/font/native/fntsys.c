@@ -323,6 +323,8 @@ void fntInit()
 {
     int i;
 
+    if (font_library_ready)
+        return;
     if (FT_Init_FreeType(&font_library)) {
         // just report over the ps2link
         return;
@@ -380,8 +382,14 @@ int fntLoadMemory(const char *path, void *data, int data_size, int size)
     font_t *font = NULL;
     int id;
 
-    if (!font_library_ready)
-        return FNT_ERROR;
+    if (!font_library_ready) {
+        graphics_service_init();
+        if (!getGSGLOBAL())
+            return FNT_ERROR;
+        fntInit();
+        if (!font_library_ready)
+            return FNT_ERROR;
+    }
     size = fntClampSize(size);
 
     id = fntFindShared(path, size);
@@ -724,17 +732,18 @@ static void fntLayoutAddGlyph(fnt_layout_t *layout, font_t *font, fnt_glyph_cach
     quad->x1 = (float)pen_x + ((float)glyph->ox * scale) - 0.5f;
     if (fntVideo.frame == 1) {
         quad->y1 = ((float)pen_y + ((float)glyph->oy / 2.0f) * scale) - 0.5f;
-        quad->y2 = (quad->y1 + ((float)glyph->height / 2.0f) * scale) - 0.5f;
+        quad->y2 = quad->y1 + ((float)glyph->height / 2.0f) * scale;
     } else {
         quad->y1 = (float)pen_y + ((float)glyph->oy * scale) - 0.5f;
-        quad->y2 = quad->y1 + ((float)glyph->height * scale) - 0.5f;
+        quad->y2 = quad->y1 + ((float)glyph->height * scale);
     }
-    quad->x2 = quad->x1 + ((float)glyph->width * scale) - 0.5f;
+    /* x1/y1 sit half a pixel back, so the quad spans exactly the glyph's pixels; one less dropped 1-pixel glyphs. */
+    quad->x2 = quad->x1 + ((float)glyph->width * scale);
 
     quad->uv1 = GS_SETREG_UV(owl_uv_transform(glyph->allocation->x, 1024),
         owl_uv_transform(glyph->allocation->y, 1024));
-    quad->uv2 = GS_SETREG_UV(owl_uv_transform(glyph->allocation->x + glyph->width + 0.5f, 1024),
-        owl_uv_transform(glyph->allocation->y + glyph->height + 0.5f, 1024));
+    quad->uv2 = GS_SETREG_UV(owl_uv_transform(glyph->allocation->x + glyph->width, 1024),
+        owl_uv_transform(glyph->allocation->y + glyph->height, 1024));
 }
 
 static int fntCompareQuads(const void *a, const void *b)

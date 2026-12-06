@@ -128,4 +128,9 @@ void athena_profiler_reset(int forget) {
     if(forget) { scope_count=0; register_frame(); return; }
     for(uint32_t i=0;i<scope_count;i++) { scopes[i].ticks=0; scopes[i].value=0; scopes[i].calls=0; }
 }
-void athena_profiler_module_shutdown(void) { athena_profiler_reset(1); }
+void athena_profiler_module_shutdown(void) {
+#if defined(__mips__)
+    athena_profiler_sampler_stop();
+#endif
+    athena_profiler_reset(1);
+}

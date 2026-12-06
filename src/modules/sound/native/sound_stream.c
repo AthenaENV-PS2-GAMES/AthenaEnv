@@ -13,6 +13,7 @@
 #include <athena/iop_manager.h>
 #include <athena/mutex.h>
 #include <athena/sound.h>
+#include <athena/disc_io.h>
 #include <athena/thread.h>
 
 #include "sound_internal.h"
@@ -83,6 +84,9 @@ struct AthenaSoundStream {
     int fd;
     char *path;
     uint32_t io_reset;
+    bool optical;
+    uint8_t *file_data;
+    size_t file_size, file_cursor;
     OggVorbis_File *ogg;
     /* Format of the file. */
     struct audsrv_fmt_t fmt;
@@ -130,6 +134,15 @@ struct AthenaSoundStream {
     uint32_t loops;
     bool ended;
 };
+
+struct AthenaSoundPreparation {
+    AthenaSoundStream *stream;
+    size_t loaded;
+    int state;
+};
+
+static size_t preload_budget = 8u * 1024 * 1024;
+static size_t preload_used;
 
 typedef enum {
     PLAYER_IDLE,
@@ -215,6 +228,7 @@ static struct {
     uint32_t block_head;
     uint32_t block_count;
     uint32_t queued_bytes;
+    uint32_t underruns;
     /* Bumped to discard what the reader is decoding. */
     uint32_t read_gen;
     /* Stream the reader decodes outside the lock. */
@@ -357,22 +371,61 @@ static int stream_setup(AthenaSoundStream *stream) {
  * only replaced by reopening the path (see stream_reopen()).
  */
 static bool stream_file_stale(const AthenaSoundStream *stream) {
-    return stream->io_reset != iopman_reset_count();
+    return stream->fd >= 0 && stream->io_reset != iopman_reset_count();
 }
 
-/* read() until `bytes` or the end of the file; -1 on error. */
-static long file_read(int fd, void *out, size_t bytes) {
-    size_t done = 0;
+static long stream_read(AthenaSoundStream *stream, void *out, size_t bytes) {
+    if (stream->fd < 0 && stream->file_data) {
+        size_t available = stream->file_size - stream->file_cursor;
+        if (bytes > available)
+            bytes = available;
+        memcpy(out, stream->file_data + stream->file_cursor, bytes);
+        stream->file_cursor += bytes;
+        return bytes;
+    }
 
+    size_t done = 0;
     while (done < bytes) {
-        long got = (long)read(fd, (char *)out + done, bytes - done);
+        size_t chunk = bytes - done;
+        if (stream->optical && chunk > ATHENA_DISC_READ_CHUNK)
+            chunk = ATHENA_DISC_READ_CHUNK;
+        bool locked = athena_disc_io_begin(stream->optical);
+        ssize_t got = read(stream->fd, (char *)out + done, chunk);
+        athena_disc_io_end(locked);
         if (got < 0)
-            return done > 0 ? (long)done : -1;
+            return done ? (long)done : -1;
         if (got == 0)
             break;
-        done += (size_t)got;
+        done += got;
     }
-    return (long)done;
+    return done;
+}
+
+static off_t stream_file_seek(AthenaSoundStream *stream, off_t offset, int whence) {
+    if (stream->fd < 0 && stream->file_data) {
+        int64_t position = offset;
+        if (whence == SEEK_CUR)
+            position += stream->file_cursor;
+        else if (whence == SEEK_END)
+            position += stream->file_size;
+        else if (whence != SEEK_SET)
+            return -1;
+        if (position < 0 || (uint64_t)position > stream->file_size)
+            return -1;
+        stream->file_cursor = position;
+        return position;
+    }
+    bool locked = athena_disc_io_begin(stream->optical);
+    off_t position = lseek(stream->fd, offset, whence);
+    athena_disc_io_end(locked);
+    return position;
+}
+
+static int stream_open_fd(const AthenaSoundStream *stream) {
+    bool locked = athena_disc_io_begin(stream->optical);
+    int fd = open(stream->path, O_RDONLY);
+    athena_disc_io_end(locked);
+    return fd;
 }
 
 /* libvorbisfile reads through the stream's descriptor too. */
@@ -382,13 +435,13 @@ static size_t ogg_read(void *out, size_t size, size_t count, void *source) {
 
     if (size == 0 || count == 0)
         return 0;
-    got = file_read(stream->fd, out, size * count);
+    got = stream_read(stream, out, size * count);
     return got > 0 ? (size_t)got / size : 0;
 }
 
 static int ogg_seek(void *source, ogg_int64_t offset, int whence) {
     AthenaSoundStream *stream = source;
-    return lseek(stream->fd, (off_t)offset, whence) < 0 ? -1 : 0;
+    return stream_file_seek(stream, (off_t)offset, whence) < 0 ? -1 : 0;
 }
 
 /* The stream closes its descriptor itself (never a stale one). */
@@ -399,7 +452,7 @@ static int ogg_close(void *source) {
 
 static long ogg_tell(void *source) {
     AthenaSoundStream *stream = source;
-    return (long)lseek(stream->fd, 0, SEEK_CUR);
+    return (long)stream_file_seek(stream, 0, SEEK_CUR);
 }
 
 static const ov_callbacks ogg_callbacks = { ogg_read, ogg_seek, ogg_close, ogg_tell };
@@ -407,7 +460,6 @@ static const ov_callbacks ogg_callbacks = { ogg_read, ogg_seek, ogg_close, ogg_t
 /* Walks the RIFF chunks: "fmt " may be longer than 16 bytes and other chunks
  * (LIST, fact, ...) may come before "data". */
 static int stream_open_wav(AthenaSoundStream *stream) {
-    int fd = stream->fd;
     uint8_t header[12];
     uint8_t chunk[8];
     /* Up to WAVE_FORMAT_EXTENSIBLE's sub-format GUID. */
@@ -418,9 +470,9 @@ static int stream_open_wav(AthenaSoundStream *stream) {
     uint16_t tag;
     int status;
 
-    if ((file_size = (long)lseek(fd, 0, SEEK_END)) < 0 || lseek(fd, 0, SEEK_SET) != 0)
+    if ((file_size = (long)stream_file_seek(stream, 0, SEEK_END)) < 0 || stream_file_seek(stream, 0, SEEK_SET) != 0)
         return ATHENA_SOUND_ERR_READ;
-    if (file_read(fd, header, sizeof(header)) != (long)sizeof(header) ||
+    if (stream_read(stream, header, sizeof(header)) != (long)sizeof(header) ||
         memcmp(header, "RIFF", 4) != 0 || memcmp(header + 8, "WAVE", 4) != 0)
         return ATHENA_SOUND_ERR_FORMAT;
 
@@ -428,14 +480,14 @@ static int stream_open_wav(AthenaSoundStream *stream) {
         uint32_t size, pad;
         long here, next;
 
-        if (file_read(fd, chunk, sizeof(chunk)) != (long)sizeof(chunk)) {
+        if (stream_read(stream, chunk, sizeof(chunk)) != (long)sizeof(chunk)) {
             sound_set_detail("no \"data\" chunk");
             return ATHENA_SOUND_ERR_FORMAT;
         }
         size = read_le32(chunk + 4);
         /* Chunks are padded to an even size. */
         pad = size & 1;
-        here = (long)lseek(fd, 0, SEEK_CUR);
+        here = (long)stream_file_seek(stream, 0, SEEK_CUR);
         if (here < 0)
             return ATHENA_SOUND_ERR_READ;
         if (memcmp(chunk, "data", 4) == 0) {
@@ -449,10 +501,10 @@ static int stream_open_wav(AthenaSoundStream *stream) {
         next = here + (long)size + (long)pad;
         if (memcmp(chunk, "fmt ", 4) == 0) {
             format_size = size < sizeof(format) ? size : sizeof(format);
-            if (format_size < 16 || file_read(fd, format, format_size) != (long)format_size)
+            if (format_size < 16 || stream_read(stream, format, format_size) != (long)format_size)
                 return ATHENA_SOUND_ERR_FORMAT;
         }
-        if (next > file_size || lseek(fd, next, SEEK_SET) != next) {
+        if (next > file_size || stream_file_seek(stream, next, SEEK_SET) != next) {
             sound_set_detail("no \"data\" chunk");
             return ATHENA_SOUND_ERR_FORMAT;
         }
@@ -485,7 +537,7 @@ static int stream_open_wav(AthenaSoundStream *stream) {
     if (status < 0)
         return status;
     stream->total_frames = data_size / stream->frame_bytes;
-    return lseek(fd, stream->data_offset, SEEK_SET) == stream->data_offset ?
+    return stream_file_seek(stream, stream->data_offset, SEEK_SET) == stream->data_offset ?
         ATHENA_SOUND_OK : ATHENA_SOUND_ERR_READ;
 }
 
@@ -497,7 +549,7 @@ static int stream_open_ogg(AthenaSoundStream *stream) {
     stream->ogg = calloc(1, sizeof(*stream->ogg));
     if (!stream->ogg)
         return ATHENA_SOUND_ERR_MEMORY;
-    if (lseek(stream->fd, 0, SEEK_SET) != 0 ||
+    if (stream_file_seek(stream, 0, SEEK_SET) != 0 ||
         ov_open_callbacks(stream, stream->ogg, NULL, 0, ogg_callbacks) < 0) {
         free(stream->ogg);
         stream->ogg = NULL;
@@ -534,6 +586,11 @@ static void stream_close(AthenaSoundStream *stream) {
     stream->ogg = NULL;
     free(stream->source);
     stream->source = NULL;
+    if (stream->file_data) {
+        preload_used -= stream->file_size;
+        free(stream->file_data);
+        stream->file_data = NULL;
+    }
     free(stream->path);
     stream->path = NULL;
 }
@@ -545,7 +602,7 @@ static void stream_close(AthenaSoundStream *stream) {
 static bool stream_reopen(AthenaSoundStream *stream) {
     stream_close_file(stream);
     stream->io_reset = iopman_reset_count();
-    stream->fd = open(stream->path, O_RDONLY);
+    stream->fd = stream_open_fd(stream);
     if (stream->fd < 0)
         return false;
     if (stream->type == ATHENA_SOUND_STREAM_OGG &&
@@ -558,62 +615,186 @@ static bool stream_reopen(AthenaSoundStream *stream) {
     return true;
 }
 
-AthenaSoundStream *athena_sound_stream_open(const char *path, int *result) {
-    AthenaSoundStream *stream;
-    uint8_t magic[4];
-    int status;
-
+static AthenaSoundStream *stream_open_path(const char *path, int *result) {
+    AthenaSoundStream *stream = NULL;
+    int status = ATHENA_SOUND_ERR_ARGS;
     sound_set_detail(NULL);
-    if (!path || !path[0]) {
-        status = ATHENA_SOUND_ERR_ARGS;
-        goto fail;
-    }
+    if (!path || !path[0])
+        goto done;
+    status = ATHENA_SOUND_ERR_MEMORY;
     stream = calloc(1, sizeof(*stream));
-    if (!stream) {
-        status = ATHENA_SOUND_ERR_MEMORY;
-        goto fail;
-    }
+    if (!stream)
+        goto done;
     stream->fd = -1;
     stream->path = sound_absolute_path(path);
-    if (!stream->path) {
-        free(stream);
-        status = ATHENA_SOUND_ERR_MEMORY;
-        goto fail;
+    if (stream->path) {
+        stream->optical = athena_disc_io_path(stream->path);
+        stream->io_reset = iopman_reset_count();
+        stream->fd = stream_open_fd(stream);
+        status = stream->fd < 0 ? ATHENA_SOUND_ERR_OPEN : ATHENA_SOUND_OK;
     }
-    stream->io_reset = iopman_reset_count();
-    stream->fd = open(stream->path, O_RDONLY);
-    if (stream->fd < 0) {
+    if (status < 0) {
         stream_close(stream);
         free(stream);
-        status = ATHENA_SOUND_ERR_OPEN;
-        goto fail;
+        stream = NULL;
     }
-    if (file_read(stream->fd, magic, sizeof(magic)) != (long)sizeof(magic)) {
-        status = ATHENA_SOUND_ERR_FORMAT;
-    } else if (memcmp(magic, "OggS", 4) == 0) {
+done:
+    if (result)
+        *result = status;
+    return stream;
+}
+
+static int stream_parse(AthenaSoundStream *stream) {
+    uint8_t magic[4];
+    int status = ATHENA_SOUND_ERR_FORMAT;
+    if (stream_read(stream, magic, sizeof(magic)) != sizeof(magic))
+        return status;
+    if (!memcmp(magic, "OggS", 4))
         status = stream_open_ogg(stream);
-    } else if (memcmp(magic, "RIFF", 4) == 0) {
+    else if (!memcmp(magic, "RIFF", 4))
         status = stream_open_wav(stream);
-    } else {
-        status = ATHENA_SOUND_ERR_FORMAT;
-    }
-    if (status == ATHENA_SOUND_OK && stream->total_frames == 0) {
+    if (status == ATHENA_SOUND_OK && !stream->total_frames) {
         sound_set_detail("no audio data");
-        status = ATHENA_SOUND_ERR_FORMAT;
+        return ATHENA_SOUND_ERR_FORMAT;
     }
-    if (status != ATHENA_SOUND_OK) {
+    return status;
+}
+
+AthenaSoundStream *athena_sound_stream_open(const char *path, int *result) {
+    AthenaSoundStream *stream = stream_open_path(path, result);
+    if (!stream)
+        return NULL;
+    int status = stream_parse(stream);
+    if (result)
+        *result = status;
+    if (status < 0) {
         stream_close(stream);
         free(stream);
+        return NULL;
+    }
+    return stream;
+}
+
+bool athena_sound_stream_set_preload_budget(size_t bytes) {
+    if (bytes < preload_used || bytes > INT32_MAX)
+        return false;
+    preload_budget = bytes;
+    return true;
+}
+
+size_t athena_sound_stream_preload_used(void) {
+    return preload_used;
+}
+
+AthenaSoundPreparation *athena_sound_prepare_begin(const char *path, int *result) {
+    int status;
+    AthenaSoundStream *stream = stream_open_path(path, &status);
+    if (!stream)
+        goto fail;
+    off_t length = stream_file_seek(stream, 0, SEEK_END);
+    status = ATHENA_SOUND_ERR_READ;
+    if (length <= 0 || stream_file_seek(stream, 0, SEEK_SET) != 0)
+        goto fail;
+    status = ATHENA_SOUND_ERR_MEMORY;
+    if ((size_t)length > preload_budget - preload_used) {
+        sound_set_detail("stream preload budget exhausted");
         goto fail;
     }
+
+    AthenaSoundPreparation *preparation = calloc(1, sizeof(*preparation));
+    if (!preparation)
+        goto fail;
+    stream->file_data = malloc(length);
+    if (!stream->file_data) {
+        free(preparation);
+        goto fail;
+    }
+    stream->file_size = length;
+    preload_used += length;
+    preparation->stream = stream;
     if (result)
         *result = ATHENA_SOUND_OK;
-    return stream;
-
+    return preparation;
 fail:
+    if (stream) {
+        stream_close(stream);
+        free(stream);
+    }
     if (result)
         *result = status;
     return NULL;
+}
+
+int athena_sound_prepare_step(AthenaSoundPreparation *preparation, size_t bytes) {
+    if (!preparation || !bytes)
+        return ATHENA_SOUND_ERR_ARGS;
+    if (preparation->state)
+        return preparation->state;
+    AthenaSoundStream *stream = preparation->stream;
+    if (!stream)
+        return ATHENA_SOUND_ERR_ARGS;
+
+    int status = ATHENA_SOUND_ERR_CANCELLED;
+    if (stream_file_stale(stream))
+        goto fail;
+    size_t remaining = stream->file_size - preparation->loaded;
+    if (bytes > ATHENA_DISC_READ_CHUNK)
+        bytes = ATHENA_DISC_READ_CHUNK;
+    if (bytes > remaining)
+        bytes = remaining;
+    status = ATHENA_SOUND_ERR_READ;
+    if (stream_read(stream, stream->file_data + preparation->loaded, bytes) != (long)bytes)
+        goto fail;
+    preparation->loaded += bytes;
+    if (preparation->loaded < stream->file_size)
+        return 0;
+
+    stream_close_file(stream);
+    status = stream_parse(stream);
+    if (status < 0)
+        goto fail;
+    preparation->state = 1;
+    return 1;
+
+fail:
+    stream_close(stream);
+    free(stream);
+    preparation->stream = NULL;
+    preparation->state = status;
+    return status;
+}
+
+AthenaSoundStream *athena_sound_prepare_take(AthenaSoundPreparation *preparation) {
+    if (!preparation || preparation->state != 1)
+        return NULL;
+    AthenaSoundStream *stream = preparation->stream;
+    preparation->stream = NULL;
+    return stream;
+}
+
+void athena_sound_prepare_destroy(AthenaSoundPreparation *preparation) {
+    if (!preparation)
+        return;
+    if (preparation->stream) {
+        stream_close(preparation->stream);
+        free(preparation->stream);
+    }
+    free(preparation);
+}
+
+AthenaSoundStream *athena_sound_stream_preload(const char *path, int *result) {
+    int status;
+    AthenaSoundPreparation *preparation = athena_sound_prepare_begin(path, &status);
+    if (preparation) {
+        do {
+            status = athena_sound_prepare_step(preparation, ATHENA_DISC_READ_CHUNK);
+        } while (!status);
+    }
+    AthenaSoundStream *stream = athena_sound_prepare_take(preparation);
+    athena_sound_prepare_destroy(preparation);
+    if (result)
+        *result = stream ? ATHENA_SOUND_OK : status;
+    return stream;
 }
 
 /* --- Decoding (reader thread) ------------------------------------------- */
@@ -628,7 +809,7 @@ static void stream_seek_decoder(AthenaSoundStream *stream, uint32_t frame) {
             frame = (uint32_t)ov_pcm_tell(stream->ogg);
         }
     } else {
-        lseek(stream->fd, stream->data_offset + (off_t)frame * (off_t)stream->frame_bytes,
+        stream_file_seek(stream, stream->data_offset + (off_t)frame * (off_t)stream->frame_bytes,
             SEEK_SET);
     }
     stream->frame = frame;
@@ -657,7 +838,7 @@ static uint32_t stream_decode(AthenaSoundStream *stream, char *out, uint32_t byt
         if (bytes > left)
             bytes = left;
         /* An error ends the stream like the end of the file would. */
-        read_bytes = file_read(stream->fd, out, bytes);
+        read_bytes = stream_read(stream, out, bytes);
         got = read_bytes > 0 ? (uint32_t)read_bytes : 0;
         got -= got % stream->frame_bytes;
         stream->frame += (uint32_t)got / stream->frame_bytes;
@@ -1093,6 +1274,7 @@ static void player_feed(uint32_t bytes, int queued) {
             count = bytes < player.ring_bytes / 4 ? bytes : player.ring_bytes / 4;
             count -= count % player.frame_bytes;
             if (count > 0) {
+                player.underruns++;
                 player_add_segment(stream, SEGMENT_HOLD, player.next_frame, false);
                 player_write_silence(count);
             }
@@ -1737,4 +1919,13 @@ int athena_sound_set_volume(int volume) {
 
 int athena_sound_get_volume(void) {
     return player.volume;
+}
+
+uint32_t athena_sound_stream_underruns(void) {
+    if (!player.lock)
+        return 0;
+    player_lock();
+    uint32_t count = player.underruns;
+    player_unlock();
+    return count;
 }

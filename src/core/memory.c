@@ -280,5 +280,6 @@ void get_memory_stats(AthenaMemoryStats *stats) {
     stats->heap_limit=(uintptr_t)EndOfHeap();
     if(stats->heap_limit>=stats->heap_start) stats->heap_capacity=stats->heap_limit-stats->heap_start;
     if(stats->heap_limit>=stats->heap_break) stats->heap_uncommitted=stats->heap_limit-stats->heap_break;
+    stats->heap_top_span = stats->heap_top_free + stats->heap_uncommitted;
 #endif
 }

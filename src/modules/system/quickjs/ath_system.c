@@ -438,9 +438,14 @@ static JSValue athena_system_get_memory_stats(JSContext *ctx, JSValue this_val, 
     JS_SetPropertyStr(ctx, info, "heapTopFree", JS_NewInt64(ctx, (int64_t)memory.heap_top_free));
     JS_SetPropertyStr(ctx, info, "heapNonTopFree", JS_NewInt64(ctx, (int64_t)memory.heap_non_top_free));
     {
+#ifdef ATHENA_QUICKJS_FAST_ALLOC
+        const int overhead = 16;
+#else
         /* QuickJS adds an estimated 8-byte header per block. */
+        const int overhead = 8;
+#endif
         JS_SetPropertyStr(ctx, info, "jsHeap",
-            JS_NewInt64(ctx, usage.malloc_size - 8 * usage.malloc_count));
+            JS_NewInt64(ctx, usage.malloc_size - overhead * usage.malloc_count));
         JS_SetPropertyStr(ctx, info, "jsLimit", JS_NewInt64(ctx, usage.malloc_limit));
         JS_SetPropertyStr(ctx, info, "jsObjects", JS_NewInt64(ctx, usage.obj_count));
     }
@@ -448,6 +453,9 @@ static JSValue athena_system_get_memory_stats(JSContext *ctx, JSValue this_val, 
     JS_SetPropertyStr(ctx,info,"heapStart",JS_NewInt64(ctx,memory.heap_start));
     JS_SetPropertyStr(ctx,info,"heapBreak",JS_NewInt64(ctx,memory.heap_break));
     JS_SetPropertyStr(ctx,info,"heapLimit",JS_NewInt64(ctx,memory.heap_limit));
+    JS_SetPropertyStr(ctx,info,"heapLargestFree",memory.heap_largest_free_known ?
+        JS_NewInt64(ctx,memory.heap_largest_free) : JS_NULL);
+    JS_SetPropertyStr(ctx,info,"heapTopSpan",JS_NewInt64(ctx,memory.heap_top_span));
     JS_SetPropertyStr(ctx,info,"heapCapacity",JS_NewInt64(ctx,memory.heap_capacity));
     JS_SetPropertyStr(ctx,info,"heapUncommitted",JS_NewInt64(ctx,memory.heap_uncommitted));
     JS_SetPropertyStr(ctx,info,"physicalEE",JS_NewUint32(ctx,GetMemorySize()));
@@ -505,6 +513,12 @@ static JSValue athena_system_get_graphics_memory_stats(JSContext *ctx,JSValue th
     FIELD("largestBlock",v.largest_block); FIELD("largestPageBlock",v.largest_page_block);
     FIELD("freeIntervals",v.free_intervals); FIELD("nodes",v.nodes);
     FIELD("diagnosticsEnabled",v.diagnostics_enabled); FIELD("peakUsed",v.peak_used);
+    FIELD("residentTextures",v.resident_textures);
+    FIELD("allocatedTextures",v.allocated_textures);
+    FIELD("uploadedBytesLastFrame",v.uploaded_bytes_last_frame);
+    FIELD("evictionsLastFrame",v.evictions_last_frame);
+    FIELD("partialRuns",v.partial_runs);
+    FIELD("partialBandsReused",v.partial_bands_reused);
     FIELD("evictions",v.evictions); FIELD("allocationFailures",v.allocation_failures);
     FIELD("queueCancellations",v.queue_cancellations); FIELD("linearRetirements",v.linear_retirements);
     FIELD("macroblockRetirements",v.macroblock_retirements); FIELD("queuedUploads",v.queued_uploads);

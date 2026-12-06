@@ -1,6 +1,7 @@
 #include <stddef.h>
 
 #include <athena/screen.h>
+#include <athena/graphics/sync.h>
 
 bool athena_screen_ready(void) {
     return getGSGLOBAL() != NULL;
@@ -140,4 +141,20 @@ uint32_t athena_screen_free_vram(void) {
     if (!getGSGLOBAL())
         return 0;
     return (uint32_t)getFreeVRAM(VRAM_SIZE) - (uint32_t)getFreeVRAM(VRAM_USED_TOTAL);
+}
+
+
+AthenaScreenResult athena_screen_set_flip_mode(AthenaScreenFlipMode mode)
+{
+    if (!athena_screen_ready())
+        return ATHENA_SCREEN_ERR_NOT_READY;
+    if (mode != ATHENA_SCREEN_FLIP_SYNC && mode != ATHENA_SCREEN_FLIP_VBLANK_ASYNC)
+        return ATHENA_SCREEN_ERR_INVALID;
+    graphics_set_async_flip(mode == ATHENA_SCREEN_FLIP_VBLANK_ASYNC);
+    return ATHENA_SCREEN_OK;
+}
+
+void athena_screen_wait_present(void)
+{
+    graphics_wait_present();
 }

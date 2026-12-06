@@ -22,6 +22,10 @@ typedef struct {
     size_t physical_ee, linked_image_span;
     uintptr_t heap_start, heap_break, heap_limit;
     size_t heap_capacity, heap_uncommitted;
+    /* Exact largest reusable payload is unavailable on the current newlib. */
+    unsigned heap_largest_free_known;
+    size_t heap_largest_free;
+    size_t heap_top_span;         /* estimate: top chunk + uncommitted bytes */
     size_t heap_non_top_free;     /* free bytes outside top chunk */
 } AthenaMemoryStats;
 

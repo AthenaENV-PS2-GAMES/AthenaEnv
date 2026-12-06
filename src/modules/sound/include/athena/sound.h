@@ -13,6 +13,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #define ATHENA_SOUND_CHANNELS 24
 #define ATHENA_SOUND_MAX_VOLUME 100
@@ -74,6 +75,23 @@ typedef enum {
  * stereo, float) are converted on the EE while they play.
  */
 AthenaSoundStream *athena_sound_stream_open(const char *path, int *result);
+typedef struct AthenaSoundPreparation AthenaSoundPreparation;
+
+/* Main/script thread. Reserve bounded EE memory for the file on begin.
+ * Step reads at most bytes (and at most 16 KiB). Returns 0 while loading,
+ * 1 when ready, or a negative AthenaSoundResult. An IOP reset cancels an
+ * incomplete load. Destroy cancels and releases any unclaimed resources. */
+AthenaSoundPreparation *athena_sound_prepare_begin(const char *path, int *result);
+int athena_sound_prepare_step(AthenaSoundPreparation *preparation, size_t bytes);
+AthenaSoundStream *athena_sound_prepare_take(AthenaSoundPreparation *preparation);
+void athena_sound_prepare_destroy(AthenaSoundPreparation *preparation);
+/* Convenience function for a loading screen. The result plays from EE RAM. */
+AthenaSoundStream *athena_sound_stream_preload(const char *path, int *result);
+bool athena_sound_stream_set_preload_budget(size_t bytes);
+size_t athena_sound_stream_preload_used(void);
+/* Number of feed operations that inserted silence while waiting for the reader. */
+uint32_t athena_sound_stream_underruns(void);
+
 /* Stops the stream if it is the one playing. */
 void athena_sound_stream_destroy(AthenaSoundStream *stream);
 
@@ -125,6 +143,18 @@ typedef struct AthenaSfx AthenaSfx;
  * an end flag is refused, since the SPU2 would play into other samples.
  */
 AthenaSfx *athena_sfx_load(const char *path, int *result);
+/* Uploads an APCM entry from a file range, with no persistent EE copy.
+ * Pass -1 to open the path, or lend an open descriptor for the same file.
+ * The caller retains the descriptor and must give this call exclusive access.
+ * The file and range must remain available for re-upload after an IOP reset. */
+AthenaSfx *athena_sfx_load_file_range(const char *path, int fd, uint32_t offset, uint32_t size, int *result);
+/* Main/script thread. Copies a checked APCM buffer into bounded EE RAM
+ * and uploads it now. The caller may release its buffer after return. */
+AthenaSfx *athena_sfx_load_memory(const void *data, size_t size, int *result);
+/* Same copy and validation; defers SPU2 upload until first play. */
+AthenaSfx *athena_sfx_cache_memory(const void *data, size_t size, int *result);
+/* Cannot reduce the budget below outstanding EE allocations. */
+bool athena_sfx_set_ee_budget(size_t bytes);
 void athena_sfx_destroy(AthenaSfx *sfx);
 
 /*
@@ -222,6 +252,8 @@ typedef struct {
     /* Freed but not reusable yet. */
     uint32_t wasted;
     uint32_t samples;
+    size_t ee_bytes, ee_budget;
+    uint32_t ee_evictions;
 } AthenaSoundMemoryStats;
 
 void athena_sfx_get_memory_stats(AthenaSoundMemoryStats *stats);

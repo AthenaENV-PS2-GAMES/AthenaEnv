@@ -55,6 +55,12 @@ declare namespace Screen {
     function waitVblankStart(): void;
     /** Enables or disables synchronization with vertical blank. */
     function setVSync(enabled: boolean): void;
+
+    /** Async presents a completed double-buffered frame at vblank when vsync is enabled. */
+    function setFlipMode(mode: "sync" | "vblank-async"): void;
+
+    /** Waits for the queued presentation; drawing the next frame also waits. */
+    function waitPresent(): void;
     /** Enables or disables the on-screen frame counter. */
     function setFrameCounter(enabled: boolean): void;
     /**

@@ -1,4 +1,5 @@
 #include <athena/graphics/owl_packet.h>
+#include <athena/graphics/sync.h>
 #include <debug.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -132,6 +133,7 @@ void owl_wait_generation(uint64_t generation) {
 }
 
 owl_packet *owl_query_packet(owl_channel channel, size_t size) {
+    graphics_wait_present();
     OWL_COUNT(queries);
     /* Writers assume a valid packet and do not handle NULL. Fail before any
      * write on an invalid reservation rather than corrupting the DMA ring.

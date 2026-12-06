@@ -7,11 +7,13 @@
   "required": false,
   "default": true,
   "sources": [
-    "native/image.c"
+    "native/image.c",
+    "native/image_pool.c"
   ],
   "dependencies": {
     "modules": [
-      "graphics"
+      "graphics",
+      "archive"
     ],
     "iop": [],
     "ee_libs": []

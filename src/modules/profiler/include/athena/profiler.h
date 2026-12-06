@@ -1,5 +1,6 @@
 #ifndef ATHENA_PROFILER_H
 #define ATHENA_PROFILER_H
+#include <stdbool.h>
 #include <stdint.h>
 /* CPU time markers and per-frame counters with a short history.
  *
@@ -62,6 +63,26 @@ uint32_t athena_profiler_errors(void);
 void athena_profiler_reset(int forget);
 /* Raw clock and its rate. */
 uint32_t athena_profiler_ticks(void);
+/* Wrap-safe for intervals shorter than one complete 32-bit Count period. */
+static inline uint32_t athena_profiler_elapsed(uint32_t start, uint32_t end) {
+    return end - start;
+}
+
+typedef struct {
+    uintptr_t pc;
+    uint32_t tick;
+} AthenaProfilerSample;
+
+typedef struct {
+    uint32_t captured, dropped, handler_ticks;
+} AthenaProfilerSampleStats;
+
+/* EE Timer1, period in horizontal syncs. Fails if Timer1 is in use. Main thread. */
+bool athena_profiler_sampler_start(uint16_t hsyncs);
+void athena_profiler_sampler_stop(void);
+/* Stop first. The internal sample buffer remains valid until the next start. */
+const AthenaProfilerSample *athena_profiler_sampler_read(AthenaProfilerSampleStats *stats);
+
 float athena_profiler_ticks_to_ms(uint32_t ticks);
 void athena_profiler_module_shutdown(void);
 #endif

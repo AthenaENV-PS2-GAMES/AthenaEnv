@@ -44,6 +44,8 @@ struct SVramBlock {
 	unsigned int iUseCount;
 	unsigned int iUseCountPrev;
 	unsigned int bLocked;
+	/* PartialUpload textures: bands of rows already sent to this block. */
+	uint32_t iBands;
 
 	GSSURFACE * tex;
 	struct SVramBlock * pNext;
@@ -54,6 +56,7 @@ struct SVramBlock {
 #if ATHENA_MEMORY_DIAGNOSTICS
 static unsigned vram_peak;
 static uint64_t vram_evictions, vram_failures, queue_cancellations;
+static uint64_t frame_evictions, evictions_last_frame;
 static uint64_t linear_retirements, macroblock_retirements;
 #define VRAM_COUNT(field) (++field)
 #define VRAM_PEAK() do { unsigned live=texture_manager_used_memory(); if(live>vram_peak) vram_peak=live; } while(0)
@@ -70,6 +73,7 @@ static int texture_upload_queue_top = 0;
 /* Bytes sent to VRAM during the current frame and during the last one. */
 static volatile unsigned int uploaded_bytes = 0;
 static unsigned int uploaded_bytes_last = 0;
+static uint64_t partial_runs, partial_bands_reused;
 
 GSSURFACE *texture_upload_queue[TEXTURE_UPLOAD_QUEUE_SIZE] = { NULL };
 
@@ -229,7 +233,7 @@ static void stream_direct_cnt(owl_packet *packet, int qwc)
 }
 
 static void stream_send(owl_packet *packet, uint32_t *mem, int width,
-	int height, uint32_t tbp, int psm, uint32_t tbw)
+	int height, uint32_t tbp, int psm, uint32_t tbw, int row)
 {
 	int qwc = stream_qwords(athena_surface_size(width, height, psm));
 
@@ -238,7 +242,7 @@ static void stream_send(owl_packet *packet, uint32_t *mem, int width,
 	stream_direct_cnt(packet, 5);
 	owl_add_tag(packet, GIF_AD, GIFTAG(4, 0, 0, 0, 0, 1));
 	owl_add_tag(packet, GS_BITBLTBUF, GS_SETREG_BITBLTBUF(0, 0, 0, tbp/256, tbw, psm));
-	owl_add_tag(packet, GS_TRXPOS, GS_SETREG_TRXPOS(0, 0, 0, 0, 0));
+	owl_add_tag(packet, GS_TRXPOS, GS_SETREG_TRXPOS(0, 0, 0, row, 0));
 	owl_add_tag(packet, GS_TRXREG, GS_SETREG_TRXREG(width, height));
 	owl_add_tag(packet, GS_TRXDIR, GS_SETREG_TRXDIR(0));
 
@@ -257,22 +261,106 @@ static void stream_send(owl_packet *packet, uint32_t *mem, int width,
 }
 
 /*
+ * Partial uploads. A PartialUpload texture is split into at most 32 bands of
+ * band_rows rows; its VRAM block remembers which bands were sent since the
+ * block was allocated or the texture invalidated. Rows are linear in EE
+ * memory, so band runs upload as plain sub-rectangles (full width, TRXPOS
+ * row). 0 means the texture uploads whole.
+ */
+static unsigned partial_band_rows(const GSSURFACE *tex)
+{
+	unsigned rows;
+
+	if (!tex->PartialUpload || tex->Macroblock || !tex->Mem || tex->Height < 64)
+		return 0;
+	rows = (tex->Height + 31) / 32;
+	if (rows < 8)
+		rows = 8;
+	rows = (rows + 7) & ~7u;
+	/* Each run must start on a quadword of the EE copy. */
+	if (athena_surface_size(tex->Width, rows, tex->PSM) % 16)
+		return 0;
+	return rows;
+}
+
+static uint32_t partial_all(const GSSURFACE *tex, unsigned band_rows)
+{
+	unsigned bands = (tex->Height + band_rows - 1) / band_rows;
+
+	return bands >= 32 ? 0xFFFFFFFFu : (1u << bands) - 1;
+}
+
+/* Bands holding rows [row0, row1), widened by one row for the filter. */
+static uint32_t partial_need(const GSSURFACE *tex, unsigned band_rows,
+	int row0, int row1)
+{
+	uint32_t all = partial_all(tex, band_rows);
+	unsigned b0, b1;
+
+	if (row0 >= row1)
+		return all;
+	row0 -= 1;
+	row1 += 1;
+	if (row0 < 0)
+		row0 = 0;
+	if (row1 > (int)tex->Height)
+		row1 = tex->Height;
+	if (row0 >= row1)
+		return all;
+	b0 = row0 / band_rows;
+	b1 = (row1 - 1) / band_rows;
+	if (b1 - b0 >= 31)
+		return all;
+	return (((1u << (b1 - b0 + 1)) - 1) << b0) & all;
+}
+
+/* Takes the lowest run of consecutive bands out of *mask. */
+static bool partial_next_run(uint32_t *mask, unsigned *first, unsigned *count)
+{
+	uint32_t rest;
+
+	if (!*mask)
+		return false;
+	*first = __builtin_ctz(*mask);
+	rest = *mask >> *first;
+	*count = rest == 0xFFFFFFFFu ? 32 : __builtin_ctz(~rest);
+	*mask = *count >= 32 ? 0 : *mask & ~(((1u << *count) - 1) << *first);
+	return true;
+}
+
+static unsigned partial_run_rows(const GSSURFACE *tex, unsigned band_rows,
+	unsigned first, unsigned count)
+{
+	unsigned row = first * band_rows;
+	unsigned rows = count * band_rows;
+
+	return row + rows > tex->Height ? tex->Height - row : rows;
+}
+
+/*
  * Queues the upload of `tex` (its CLUT and/or pixels) in the VIF1 stream.
  * FLUSHA first: draws already queued, on PATH1 (VU1) or PATH2, and PATH3
  * uploads end before the block is overwritten. TEXFLUSH last, so the GS
  * does not sample the block's previous texture from its texture cache.
  */
 static void texture_stream_upload(GSSURFACE *tex, bool texture, bool clut,
-	int cwidth, int cheight)
+	int cwidth, int cheight, uint32_t bands, unsigned band_rows)
 {
 	owl_packet *packet;
 	/* FLUSHA 1, TEXFLUSH 3. */
 	int size = 1 + 3;
+	unsigned first, count;
 
 	if (clut)
 		size += stream_send_size(stream_qwords(
 			athena_surface_size(cwidth, cheight, tex->ClutPSM)));
-	if (texture)
+	if (texture && band_rows) {
+		uint32_t runs = bands;
+
+		while (partial_next_run(&runs, &first, &count))
+			size += stream_send_size(stream_qwords(athena_surface_size(tex->Width,
+				partial_run_rows(tex, band_rows, first, count), tex->PSM)));
+	} else if (texture)
 		size += stream_send_size(stream_qwords(
 			athena_surface_size(tex->Width, tex->Height, tex->PSM)));
 
@@ -286,10 +374,25 @@ static void texture_stream_upload(GSSURFACE *tex, bool texture, bool clut,
 
 	if (clut)
 		stream_send(packet, tex->Clut, cwidth, cheight, tex->VramClut,
-			tex->ClutPSM, 1);
-	if (texture)
+			tex->ClutPSM, 1, 0);
+	if (texture && band_rows) {
+		uint32_t runs = bands;
+
+		while (partial_next_run(&runs, &first, &count)) {
+			unsigned row = first * band_rows;
+			unsigned rows = partial_run_rows(tex, band_rows, first, count);
+			/* athena_surface_size() rejects 0 rows: the first band starts at Mem. */
+			uint8_t *start = (uint8_t *)tex->Mem +
+				(row ? athena_surface_size(tex->Width, row, tex->PSM) : 0);
+
+			SyncDCache(start, start + athena_surface_size(tex->Width, rows, tex->PSM));
+			stream_send(packet, (uint32_t *)start, tex->Width, rows, tex->Vram,
+				tex->PSM, tex->TBW, row);
+			partial_runs++;
+		}
+	} else if (texture)
 		stream_send(packet, tex->Mem, tex->Width, tex->Height, tex->Vram,
-			tex->PSM, tex->TBW);
+			tex->PSM, tex->TBW, 0);
 
 	stream_direct_cnt(packet, 2);
 	owl_add_tag(packet, GIF_AD, GIFTAG(1, 1, 0, 0, 0, 1));
@@ -427,6 +530,7 @@ _blockCreate(unsigned int start, unsigned int size)
 	block->iUseCount = 0;
 	block->iUseCountPrev = 0;
 	block->bLocked = 0;
+	block->iBands = 0;
 
 	block->tex = NULL;
 	block->pNext = NULL;
@@ -714,6 +818,11 @@ int texture_manager_push(GSSURFACE *tex) {
 
 
 int texture_manager_bind(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async) {
+	return texture_manager_bind_rows(gsGlobal, tex, async, 0, 0);
+}
+
+int texture_manager_bind_rows(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async,
+	int row0, int row1) {
 	struct SVramBlock * block;
 	bool block_created = false;
 	unsigned int ttransfer = 0;
@@ -729,6 +838,8 @@ int texture_manager_bind(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async) {
 	 * upload on PATH3: from the MARK interrupt, or now if synchronous.
 	 */
 	bool stream = !tex->Macroblock;
+	unsigned band_rows = stream ? partial_band_rows(tex) : 0;
+	uint32_t missing = 0;
 
 	for (block = __head; block != NULL; block = block->pNext) {
 		if(block->tex == tex)
@@ -762,8 +873,10 @@ int texture_manager_bind(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async) {
 		tex->VramClut = 0;
 	}
 
-	if (tex->Vram == 0)
+	if (tex->Vram == 0) {
 		ttransfer = 1;
+		block->iBands = 0;
+	}
 
 	if (tex->Clut != NULL && tex->VramClut == 0)
 		ctransfer = 1;
@@ -778,9 +891,11 @@ int texture_manager_bind(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async) {
 		athena_calculate_tbw(tex);
 
 		if (tex->Mem) {
-			SyncDCache(tex->Mem,
-				(u8 *)(tex->Mem) + athena_surface_size(
-					tex->Width, tex->Height, tex->PSM));
+			/* Partial uploads sync each run as they queue it. */
+			if (!band_rows)
+				SyncDCache(tex->Mem,
+					(u8 *)(tex->Mem) + athena_surface_size(
+						tex->Width, tex->Height, tex->PSM));
 
 			if (stream) {
 				/* Sent below, after the CLUT address is known. */
@@ -825,6 +940,14 @@ int texture_manager_bind(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async) {
 		}
 	}
 
+	if (band_rows) {
+		uint32_t need = partial_need(tex, band_rows, row0, row1);
+
+		missing = need & ~block->iBands;
+		partial_bands_reused += __builtin_popcount(need & block->iBands);
+		ttransfer = missing != 0;
+	}
+
 	VRAM_PEAK();
 	block->iUseCount++;
 
@@ -832,7 +955,9 @@ int texture_manager_bind(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async) {
 		if (!(ttransfer || ctransfer))
 			return async ? GRAPHICS_BIND_RESIDENT : 0;
 
-		texture_stream_upload(tex, ttransfer, ctransfer, cwidth, cheight);
+		texture_stream_upload(tex, ttransfer, ctransfer, cwidth, cheight,
+			missing, band_rows);
+		block->iBands |= missing;
 		if (async)
 			return GRAPHICS_BIND_RESIDENT;
 
@@ -1072,8 +1197,14 @@ void texture_manager_nextFrame(GSCONTEXT * gsGlobal)
 {
 	struct SVramBlock * block;
 
+	int interrupts = DIntr();
 	uploaded_bytes_last = uploaded_bytes;
 	uploaded_bytes = 0;
+	if (interrupts) EIntr();
+#if ATHENA_MEMORY_DIAGNOSTICS
+	evictions_last_frame = vram_evictions - frame_evictions;
+	frame_evictions = vram_evictions;
+#endif
 
 	// Register use count
 	for(block = __head; block != NULL; block = block->pNext) {
@@ -1090,9 +1221,13 @@ void texture_manager_stats_read(AthenaVramStats *out)
     memset(out,0,sizeof(*out));
     out->total=4u*1024u*1024u;
     out->initialized=__head!=NULL;
+    out->uploaded_bytes_last_frame = uploaded_bytes_last;
+    out->partial_runs = partial_runs;
+    out->partial_bands_reused = partial_bands_reused;
 #if ATHENA_MEMORY_DIAGNOSTICS
     out->diagnostics_enabled=1; out->peak_used=vram_peak;
     out->evictions=vram_evictions; out->allocation_failures=vram_failures;
+    out->evictions_last_frame = evictions_last_frame;
     out->queue_cancellations=queue_cancellations;
     out->linear_retirements=linear_retirements;
     out->macroblock_retirements=macroblock_retirements;
@@ -1110,6 +1245,9 @@ void texture_manager_stats_read(AthenaVramStats *out)
                 out->intervals[out->interval_count++]=(AthenaVramInterval){b->iStart,b->iSize};
             continue;
         }
+        bool pending = (t->Vram | t->VramClut) & TRANSFER_REQUEST_MASK;
+        pending |= t->UploadGeneration &&
+            (t->Macroblock || !owl_generation_read(t->UploadGeneration));
         out->used+=b->iSize;
         if(b->bLocked) out->locked+=b->iSize;
         if(t==main_screen_buffer[DRAW_BUFFER]||t==main_screen_buffer[DISPLAY_BUFFER])
@@ -1123,9 +1261,13 @@ void texture_manager_stats_read(AthenaVramStats *out)
             if(c>b->iSize) c=0;
             out->clut+=c;
             if(!t->Mem && t->PageAligned) out->target+=b->iSize-c;
-            else out->texture+=b->iSize-c;
+            else {
+                out->texture += b->iSize - c;
+                out->allocated_textures++;
+                out->resident_textures += !pending;
+            }
         }
-        if(t->UploadGeneration && (t->Macroblock||!owl_generation_read(t->UploadGeneration))) {
+        if(pending) {
             out->pending_surfaces++;
             void *pointers[2]={t->Mem,t->Clut};
             for(unsigned i=0;i<2;i++) {

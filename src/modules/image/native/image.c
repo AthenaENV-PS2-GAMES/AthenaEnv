@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <malloc.h>
 #include <string.h>
 
 #include <athena/graphics.h>
@@ -25,14 +26,16 @@ static GSSURFACE *image_alloc_surface(bool delayed)
 	return surface;
 }
 
-static void image_release_surface(GSSURFACE *surface)
+static void image_release_surface(GSSURFACE *surface, bool borrowed)
 {
 	if (!surface)
 		return;
 
 	graphics_surface_release(surface);
-	free(surface->Mem);
-	free(surface->Clut);
+	if (!borrowed) {
+		free(surface->Mem);
+		free(surface->Clut);
+	}
 	free(surface);
 }
 
@@ -260,7 +263,7 @@ int athena_image_apply_buffer(AthenaImage *image, const char *path,
 		athena_image_set_failed(image, path, code);
 		return -1;
 	}
-	if (image->surface && graphics_surface_is_locked(image->surface)) {
+	if (image->borrowed_pixels || (image->surface && graphics_surface_is_locked(image->surface))) {
 		athena_image_buffer_release(buffer);
 		athena_image_set_failed(image, path, ATHENA_IMAGE_LOAD_SURFACE);
 		return -1;
@@ -289,7 +292,7 @@ int athena_image_apply_buffer(AthenaImage *image, const char *path,
 	buffer->bytes = 0;
 
 	if (image->owns_surface)
-		image_release_surface(image->surface);
+		image_release_surface(image->surface, image->borrowed_pixels);
 	image->surface = surface;
 	image->owns_surface = true;
 	free(image->path);
@@ -316,7 +319,7 @@ int athena_image_load_path(AthenaImage *image, const char *path)
 {
 	AthenaImageBuffer buffer;
 
-	if (!image || !image->surface || !path ||
+	if (!image || !image->surface || image->borrowed_pixels || !path ||
 		graphics_surface_is_locked(image->surface))
 		return -1;
 	athena_image_decode(path, &buffer);
@@ -346,14 +349,57 @@ AthenaImage *athena_image_wrap(GSSURFACE *surface, bool delayed)
 	return image;
 }
 
+AthenaImage *athena_image_create_indexed_borrowed(unsigned width, unsigned height,
+	unsigned bpp, void *pixels, size_t pixels_size, void *clut, size_t clut_size)
+{
+	if (!width || width > 1024 || !height || height > 1024 ||
+		(bpp != 4 && bpp != 8) || (bpp == 4 && width % 2) || !pixels || !clut ||
+		(((uintptr_t)pixels | (uintptr_t)clut) & 127))
+		return NULL;
+
+	unsigned psm = bpp == 4 ? GS_PSM_T4 : GS_PSM_T8;
+	size_t bytes = athena_surface_size(width, height, psm);
+	if (pixels_size < ((bytes + 15) & ~(size_t)15) || clut_size != image_clut_size(psm))
+		return NULL;
+
+	AthenaImage *image = athena_image_create_empty(true);
+	if (!image)
+		return NULL;
+	GSSURFACE *surface = image->surface;
+	surface->Width = width;
+	surface->Height = height;
+	surface->PSM = psm;
+	surface->Mem = pixels;
+	surface->Clut = clut;
+	athena_calculate_tbw(surface);
+	image->borrowed_pixels = true;
+	image->width = image->endx = width;
+	image->height = image->endy = height;
+	image->loaded = true;
+	image->status = ATHENA_IMAGE_STATUS_DECODED;
+	return image;
+}
+
+bool athena_image_begin_update(AthenaImage *image)
+{
+	if (!athena_image_is_loaded(image) || !image->borrowed_pixels ||
+		graphics_surface_is_locked(image->surface))
+		return false;
+	graphics_surface_release(image->surface);
+	image->status = ATHENA_IMAGE_STATUS_DECODED;
+	return true;
+}
+
 void athena_image_destroy(AthenaImage *image)
 {
 	if (!image)
 		return;
 
 	if (image->owns_surface)
-		image_release_surface(image->surface);
-	free((void *)image->path);
+		image_release_surface(image->surface, image->borrowed_pixels);
+	if (image->release_pixel_owner)
+		image->release_pixel_owner(image->pixel_owner);
+	free(image->path);
 	free(image);
 }
 
@@ -475,11 +521,29 @@ void athena_image_draw_quad(AthenaImage *image, const float x[4], const float y[
 
 void athena_image_draw_triangles(AthenaImage *image, prim_tex_gouraud_triangle *list, int count)
 {
-	if (!athena_image_is_loaded(image) || count <= 0)
+	athena_image_draw_triangles_ex(image, list, count, COLOR_MODULATE);
+}
+
+void athena_image_draw_triangles_ex(AthenaImage *image, prim_tex_gouraud_triangle *list,
+	int count, eColorFunctions function)
+{
+	if (!athena_image_is_loaded(image) || count <= 0 || (unsigned)function > COLOR_HIGHLIGHT2)
 		return;
 	if (image->delayed && image->status == ATHENA_IMAGE_STATUS_DECODED)
 		image->status = ATHENA_IMAGE_STATUS_UPLOAD_PENDING;
-	draw_tex_triangle_gouraud_list(image->surface, 0.0f, 0.0f, list, count);
+	draw_tex_triangle_gouraud_list_ex(image->surface, 0.0f, 0.0f, list, count, function);
+}
+
+bool athena_image_set_partial_upload(AthenaImage *image, bool on)
+{
+	if (!image || !image->surface)
+		return false;
+	if (image->surface->PartialUpload != on) {
+		/* The resident bands were tracked for the old mode. */
+		graphics_surface_invalidate(image->surface);
+		image->surface->PartialUpload = on;
+	}
+	return true;
 }
 
 bool athena_image_lock(AthenaImage *image)
@@ -525,8 +589,10 @@ int athena_image_upload(AthenaImage *image, bool lock)
 	surface = image->surface;
 	if (image->owns_surface && !graphics_surface_is_locked(surface)) {
 		graphics_surface_release(surface);
-		free(surface->Mem);
-		free(surface->Clut);
+		if (!image->borrowed_pixels) {
+			free(surface->Mem);
+			free(surface->Clut);
+		}
 		surface->Mem = NULL;
 		surface->Clut = NULL;
 	}

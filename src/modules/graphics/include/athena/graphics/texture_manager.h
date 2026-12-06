@@ -38,7 +38,13 @@ typedef struct {
     unsigned nodes, peak_used, diagnostics_enabled;
     uint64_t evictions, allocation_failures, queue_cancellations;
     uint64_t linear_retirements, macroblock_retirements;
-    unsigned queued_uploads, pending_surfaces;
+    /* Allocator membership and DMA state are independent. */
+    unsigned resident_textures, allocated_textures, queued_uploads, pending_surfaces;
+    unsigned uploaded_bytes_last_frame;
+    uint64_t evictions_last_frame;
+    /* Partial uploads (PartialUpload surfaces): band runs sent, and bands
+     * a draw found already resident. */
+    uint64_t partial_runs, partial_bands_reused;
     size_t pending_cpu_payload;
     AthenaVramInterval intervals[ATHENA_VRAM_INTERVALS];
 } AthenaVramStats;
@@ -53,6 +59,12 @@ void texture_manager_shutdown(void);
 
 /// Bind a texture to VRAM, will automatically transfer the texture.
 int texture_manager_bind(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async);
+
+/// As texture_manager_bind, needing rows [row0, row1) only. A surface with
+/// PartialUpload uploads the bands that hold them and are not resident yet;
+/// any other surface binds whole. row0 >= row1 means every row.
+int texture_manager_bind_rows(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async,
+	int row0, int row1);
 
 /// Invalidate a texture, will automatically transfer the texture on next bind call.
 void texture_manager_invalidate(GSSURFACE *tex);
