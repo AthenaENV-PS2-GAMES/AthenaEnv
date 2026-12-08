@@ -3,13 +3,13 @@
  * without libmpeg or the IPU. Start codes are found by a byte-at-a-time
  * state machine, so file reads may split headers anywhere.
  */
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <athena/video.h>
 
 #include "libmpeg/libmpeg.h"
+#include "video_file.h"
 
 #define PROBE_READ_SIZE (32 * 1024)
 /* Longest header prefix parsed: the sequence extension needs 6 bytes. */
@@ -124,19 +124,18 @@ AthenaVideoError athena_video_probe(const char *path, AthenaVideoInfo *info)
 {
 	ProbeState state;
 	uint8_t *buffer;
-	FILE *file;
+	VideoFile file;
 	size_t length;
 
 	if (!path || !*path || !info)
 		return ATHENA_VIDEO_ERROR_ARGUMENT;
 	memset(info, 0, sizeof(*info));
 
-	file = fopen(path, "rb");
-	if (!file)
+	if (!video_file_open(&file, path))
 		return ATHENA_VIDEO_ERROR_OPEN;
 	buffer = malloc(PROBE_READ_SIZE);
 	if (!buffer) {
-		fclose(file);
+		video_file_close(&file);
 		return ATHENA_VIDEO_ERROR_MEMORY;
 	}
 
@@ -145,7 +144,7 @@ AthenaVideoError athena_video_probe(const char *path, AthenaVideoInfo *info)
 	state.progressive = true;
 	state.chroma_format = MPEG_CHROMA_FORMAT_420;
 	state.window = 0xFFFFFFFFu;
-	while ((length = fread(buffer, 1, PROBE_READ_SIZE, file)) > 0) {
+	while ((length = video_file_read(&file, buffer, PROBE_READ_SIZE)) > 0) {
 		for (size_t i = 0; i < length; i++)
 			probe_byte(&state, buffer[i]);
 	}
@@ -154,9 +153,9 @@ AthenaVideoError athena_video_probe(const char *path, AthenaVideoInfo *info)
 	/* A last picture without its coding extension (cut file) is a frame. */
 	probe_close_picture(&state, true);
 	free(buffer);
-	fclose(file);
+	video_file_close(&file);
 
-	if (!state.have_sequence || state.width == 0 || state.height == 0)
+	if (file.failed || !state.have_sequence || state.width == 0 || state.height == 0)
 		return ATHENA_VIDEO_ERROR_FORMAT;
 
 	info->mpeg2 = state.have_sequence_ext;

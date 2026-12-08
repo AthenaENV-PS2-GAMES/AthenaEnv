@@ -1,4 +1,3 @@
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
@@ -15,8 +14,9 @@
 #include <athena/video.h>
 
 #include "libmpeg/libmpeg.h"
+#include "video_file.h"
 
-/* File data is read in 64 KiB blocks and sent to the IPU in 2 KiB DMA chunks. */
+/* File data is buffered in 64 KiB and sent to the IPU in 2 KiB DMA chunks. */
 #define VIDEO_FILE_BUFFER_SIZE (64 * 1024)
 #define VIDEO_DMA_CHUNK_SIZE 2048
 /* A chunk normally drains at once; this long means the IPU stopped reading. */
@@ -112,7 +112,7 @@ struct AthenaVideo {
 
 	/* Decoder side. */
 	AthenaThread *worker;
-	FILE *file;
+	VideoFile file;
 	uint8_t *file_buffer;
 	size_t file_buffer_size;
 	size_t file_buffer_pos;
@@ -156,18 +156,21 @@ static void video_unlock(AthenaVideo *video)
 
 /* --- Decoder side ----------------------------------------------------- */
 
+/* File I/O acquires the disc semaphore without holding video->lock. */
 static size_t video_fill_buffer(AthenaVideo *video)
 {
-	video->file_buffer_size = fread(video->file_buffer, 1,
-		VIDEO_FILE_BUFFER_SIZE, video->file);
+	video->file_buffer_size = video_file_read(&video->file, video->file_buffer,
+		VIDEO_FILE_BUFFER_SIZE);
 	video->file_buffer_pos = 0;
 	return video->file_buffer_size;
 }
 
 static void video_rewind(AthenaVideo *video)
 {
-	fseek(video->file, 0, SEEK_SET);
-	video_fill_buffer(video);
+	if (video_file_rewind(&video->file))
+		video_fill_buffer(video);
+	else
+		video->file_buffer_size = video->file_buffer_pos = 0;
 	/* The next picture decoded is picture 0: currentFrame is its index. */
 	video->decode_frame = -1;
 }
@@ -197,12 +200,12 @@ static int video_data_callback(void *user_data)
 	size_t remaining, chunk;
 
 	(void)user_data;
-	if (!video || !video->file || video->stalled)
+	if (!video || video->stalled)
 		return 0;
 
 	if (video->file_buffer_pos >= video->file_buffer_size) {
 		if (video_fill_buffer(video) == 0) {
-			if (!video_decoder_loops(video))
+			if (video->file.failed || !video_decoder_loops(video))
 				return 0; /* libmpeg injects a sequence end code itself. */
 			/*
 			 * Seamless loop: the decoder keeps going into the start of the
@@ -361,7 +364,7 @@ static bool video_decode_into(AthenaVideo *video, uint8_t *target,
 		 * libmpeg does not tell end of stream from a decode error; either
 		 * way nothing is left to decode, so restart when looping or end.
 		 */
-		if (!video_decoder_loops(video) || video->stalled ||
+		if (video->file.failed || !video_decoder_loops(video) || video->stalled ||
 			video->sequence_error != ATHENA_VIDEO_OK)
 			return false;
 		video_restart_decoder(video);
@@ -465,11 +468,10 @@ static void video_stop_worker(AthenaVideo *video)
 	athena_thread_core_stop(video->worker);
 	athena_thread_core_wait(video->worker);
 	/*
-	 * worker_finished() signals just before ExitThread(); give the worker
-	 * time to become dormant before its stack is released.
+	 * worker_finished() signals after all disc transactions, just before
+	 * ExitThread(). Wait for the worker to exit before releasing its stack.
 	 */
-	for (int attempts = 0; attempts < 100 &&
-		athena_thread_core_get_status(video->worker) != THS_DORMANT; attempts++)
+	while (athena_thread_core_get_status(video->worker) != THS_DORMANT)
 		DelayThread(100);
 	athena_thread_core_finalize(video->worker);
 	video->worker = NULL;
@@ -554,8 +556,7 @@ AthenaVideo *athena_video_create(const char *path, AthenaVideoError *error)
 	if (!video->lock)
 		return video_fail(video, ATHENA_VIDEO_ERROR_MEMORY, error);
 
-	video->file = fopen(path, "rb");
-	if (!video->file)
+	if (!video_file_open(&video->file, path))
 		return video_fail(video, ATHENA_VIDEO_ERROR_OPEN, error);
 
 	video->file_buffer = memalign(64, VIDEO_FILE_BUFFER_SIZE);
@@ -616,8 +617,7 @@ void athena_video_destroy(AthenaVideo *video)
 		MPEG_Destroy();
 		active_video = NULL;
 	}
-	if (video->file)
-		fclose(video->file);
+	video_file_close(&video->file);
 	free(video->file_buffer);
 	/* Drop the texture manager's reference before the surface goes away. */
 	graphics_surface_release(&video->texture);
