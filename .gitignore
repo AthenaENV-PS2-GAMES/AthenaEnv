@@ -53,3 +53,5 @@ __pycache__/
 /public/catalog.json
 /public/athena.d.ts
 /public/athena-api.d.ts
+
+/bin/projects/
