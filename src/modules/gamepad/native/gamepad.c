@@ -545,12 +545,19 @@ static int gamepad_on_iop_reset(void *module) {
     return 0;
 }
 
+static void gamepad_start_driver(GamepadDriver driver, bool enabled);
+
 AthenaGamepadResult athena_gamepad_core_init(void) {
     int opened = 0;
 
     gamepad_set_defaults();
     if (gamepad_initialized)
         return ATHENA_GAMEPAD_OK;
+
+    /* PS2SDK mtapman must load and open ports before padman initializes,
+     * otherwise padman ignores multitap slots 1-3 on both controller ports. */
+    if (gamepad_enabled.multitap)
+        gamepad_start_driver(GAMEPAD_DRIVER_MTAPMAN, true);
 
     if (!gamepad_iop_start(GAMEPAD_DRIVER_PADMAN, gamepad_on_iop_reset))
         return ATHENA_GAMEPAD_ERR_IOP;
