@@ -93,6 +93,24 @@ static int sound_int(JSContext *ctx, JSValueConst value, int minimum, int maximu
     return 1;
 }
 
+/* Finite number; rejects NaN, Infinity and non-numbers. */
+static int sound_float(JSContext *ctx, JSValueConst value, const char *name, float *out) {
+    double number;
+
+    if (!JS_IsNumber(value)) {
+        sound_raise(ctx, SOUND_TYPE_ERROR, "INVALID_ARGUMENT", "%s must be a number", name);
+        return 0;
+    }
+    if (JS_ToFloat64(ctx, &number, value))
+        return 0;
+    if (!isfinite(number)) {
+        sound_raise(ctx, SOUND_RANGE_ERROR, "INVALID_ARGUMENT", "%s must be finite", name);
+        return 0;
+    }
+    *out = (float)number;
+    return 1;
+}
+
 /*
  * Throws for a native failure. With `detail` the message also carries
  * athena_sound_error_detail(), set by the open/load that just failed.
@@ -639,6 +657,39 @@ static JSValue js_sfx_from_memory(JSContext *ctx, JSValueConst self, int argc, J
     return object;
 }
 
+static JSValue js_sound_set_channel_levels_f(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    int channel;
+    float left, right;
+
+    if (!sound_argc(ctx, argc, 3, 3, "Sound.setChannelLevelsF") ||
+        !sound_int(ctx, argv[0], 0, ATHENA_SOUND_CHANNELS - 1, "Sound.setChannelLevelsF channel", &channel) ||
+        !sound_float(ctx, argv[1], "Sound.setChannelLevelsF left", &left) ||
+        !sound_float(ctx, argv[2], "Sound.setChannelLevelsF right", &right))
+        return JS_EXCEPTION;
+    athena_sfx_set_channel_levels_f(channel, left, right);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_sound_get_channel_spu_levels(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    int channel, left = 0, right = 0, result;
+    JSValue object;
+
+    if (!sound_argc(ctx, argc, 1, 1, "Sound.getChannelSpuLevels") ||
+        !sound_int(ctx, argv[0], 0, ATHENA_SOUND_CHANNELS - 1, "Sound.getChannelSpuLevels channel", &channel))
+        return JS_EXCEPTION;
+    result = athena_sfx_get_channel_spu_levels(channel, &left, &right);
+    if (result < 0)
+        return sound_throw(ctx, "Sound.getChannelSpuLevels", result, NULL, false);
+    if (result == 0)
+        return JS_NULL;
+    object = JS_NewObject(ctx);
+    if (JS_IsException(object))
+        return object;
+    JS_SetPropertyStr(ctx, object, "left", JS_NewInt32(ctx, left));
+    JS_SetPropertyStr(ctx, object, "right", JS_NewInt32(ctx, right));
+    return object;
+}
+
 static JSValue js_sfx_play(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     AthenaSfx *sfx = sfx_this(ctx, this_val);
     int channel = -1;
@@ -654,6 +705,45 @@ static JSValue js_sfx_play(JSContext *ctx, JSValueConst this_val, int argc, JSVa
     if (result < -1)
         return sound_throw(ctx, "Sfx.play", result, NULL, true);
     return JS_NewInt32(ctx, result);
+}
+
+static JSValue js_sfx_play_ex(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    AthenaSfx *sfx = sfx_this(ctx, this_val);
+    int channel = -1;
+    float gain, pan;
+    int result;
+
+    if (!sfx || !sound_argc(ctx, argc, 0, 3, "Sfx.playEx"))
+        return JS_EXCEPTION;
+    gain = athena_sfx_get_volume_f(sfx);
+    pan = athena_sfx_get_pan_f(sfx);
+    if (argc > 0 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+        int ch = -1;
+        if (!sound_int(ctx, argv[0], -1, ATHENA_SOUND_CHANNELS - 1, "Sfx.playEx channel", &ch))
+            return JS_EXCEPTION;
+        channel = ch;
+    }
+    if (argc > 1 && !JS_IsUndefined(argv[1]) &&
+        !sound_float(ctx, argv[1], "Sfx.playEx gain", &gain))
+        return JS_EXCEPTION;
+    if (argc > 2 && !JS_IsUndefined(argv[2]) &&
+        !sound_float(ctx, argv[2], "Sfx.playEx pan", &pan))
+        return JS_EXCEPTION;
+    result = athena_sfx_play_ex(sfx, channel, gain, pan);
+    if (result < -1)
+        return sound_throw(ctx, "Sfx.playEx", result, NULL, true);
+    return JS_NewInt32(ctx, result);
+}
+
+static JSValue js_sfx_set_volume_f(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    AthenaSfx *sfx = sfx_this(ctx, this_val);
+    float gain;
+
+    if (!sfx || !sound_argc(ctx, argc, 1, 1, "Sfx.setVolumeF") ||
+        !sound_float(ctx, argv[0], "Sfx.setVolumeF gain", &gain))
+        return JS_EXCEPTION;
+    athena_sfx_set_volume_f(sfx, gain);
+    return JS_UNDEFINED;
 }
 
 static JSValue js_sfx_playing(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -697,7 +787,9 @@ static JSValue js_sfx_free(JSContext *ctx, JSValueConst this_val, int argc, JSVa
 
 enum {
     SFX_PROP_VOLUME,
+    SFX_PROP_GAIN,
     SFX_PROP_PAN,
+    SFX_PROP_PAN_F,
     SFX_PROP_LOOP,
     SFX_PROP_PITCH,
     SFX_PROP_LENGTH,
@@ -711,7 +803,9 @@ static JSValue js_sfx_get(JSContext *ctx, JSValueConst this_val, int magic) {
         return JS_EXCEPTION;
     switch (magic) {
     case SFX_PROP_VOLUME: return JS_NewInt32(ctx, athena_sfx_get_volume(sfx));
+    case SFX_PROP_GAIN: return JS_NewFloat64(ctx, (double)athena_sfx_get_volume_f(sfx));
     case SFX_PROP_PAN: return JS_NewInt32(ctx, athena_sfx_get_pan(sfx));
+    case SFX_PROP_PAN_F: return JS_NewFloat64(ctx, (double)athena_sfx_get_pan_f(sfx));
     case SFX_PROP_LOOP: return JS_NewBool(ctx, athena_sfx_get_loop(sfx));
     /* The sample always plays at the pitch it was encoded with. */
     case SFX_PROP_PITCH: return JS_NewInt32(ctx, 0);
@@ -723,6 +817,7 @@ static JSValue js_sfx_get(JSContext *ctx, JSValueConst this_val, int magic) {
 static JSValue js_sfx_set(JSContext *ctx, JSValueConst this_val, JSValueConst value, int magic) {
     AthenaSfx *sfx = sfx_this(ctx, this_val);
     int number;
+    float fnumber;
 
     if (!sfx)
         return JS_EXCEPTION;
@@ -732,10 +827,20 @@ static JSValue js_sfx_set(JSContext *ctx, JSValueConst this_val, JSValueConst va
             return JS_EXCEPTION;
         athena_sfx_set_volume(sfx, number);
         return JS_UNDEFINED;
+    case SFX_PROP_GAIN:
+        if (!sound_float(ctx, value, "Sfx.gain", &fnumber))
+            return JS_EXCEPTION;
+        athena_sfx_set_volume_f(sfx, fnumber);
+        return JS_UNDEFINED;
     case SFX_PROP_PAN:
         if (!sound_int(ctx, value, ATHENA_SOUND_MIN_PAN, ATHENA_SOUND_MAX_PAN, "Sfx.pan", &number))
             return JS_EXCEPTION;
         athena_sfx_set_pan(sfx, number);
+        return JS_UNDEFINED;
+    case SFX_PROP_PAN_F:
+        if (!sound_float(ctx, value, "Sfx.panF", &fnumber))
+            return JS_EXCEPTION;
+        athena_sfx_set_pan_f(sfx, fnumber);
         return JS_UNDEFINED;
     case SFX_PROP_LOOP:
         return sound_raise(ctx, SOUND_TYPE_ERROR, "UNSUPPORTED",
@@ -748,11 +853,15 @@ static JSValue js_sfx_set(JSContext *ctx, JSValueConst this_val, JSValueConst va
 
 static const JSCFunctionListEntry sfx_proto[] = {
     JS_CFUNC_DEF("play", 1, js_sfx_play),
+    JS_CFUNC_DEF("playEx", 3, js_sfx_play_ex),
+    JS_CFUNC_DEF("setVolumeF", 1, js_sfx_set_volume_f),
     JS_CFUNC_DEF("playing", 1, js_sfx_playing),
     JS_CFUNC_DEF("stop", 0, js_sfx_stop),
     JS_CFUNC_DEF("free", 0, js_sfx_free),
     JS_CGETSET_MAGIC_DEF("volume", js_sfx_get, js_sfx_set, SFX_PROP_VOLUME),
+    JS_CGETSET_MAGIC_DEF("gain", js_sfx_get, js_sfx_set, SFX_PROP_GAIN),
     JS_CGETSET_MAGIC_DEF("pan", js_sfx_get, js_sfx_set, SFX_PROP_PAN),
+    JS_CGETSET_MAGIC_DEF("panF", js_sfx_get, js_sfx_set, SFX_PROP_PAN_F),
     JS_CGETSET_MAGIC_DEF("loop", js_sfx_get, js_sfx_set, SFX_PROP_LOOP),
     JS_CGETSET_MAGIC_DEF("pitch", js_sfx_get, js_sfx_set, SFX_PROP_PITCH),
     JS_CGETSET_MAGIC_DEF("length", js_sfx_get, NULL, SFX_PROP_LENGTH),
@@ -890,6 +999,8 @@ static const JSCFunctionListEntry sound_module_funcs[] = {
     JS_CFUNC_DEF("getVolume", 0, js_sound_get_volume),
     JS_CFUNC_DEF("setSfxVolume", 1, js_sound_set_sfx_volume),
     JS_CFUNC_DEF("getSfxVolume", 0, js_sound_get_sfx_volume),
+    JS_CFUNC_DEF("setChannelLevelsF", 3, js_sound_set_channel_levels_f),
+    JS_CFUNC_DEF("getChannelSpuLevels", 1, js_sound_get_channel_spu_levels),
     JS_CFUNC_DEF("findChannel", 0, js_sound_find_channel),
     JS_CFUNC_DEF("getMemoryStats", 0, js_sound_get_memory_stats),
     JS_CFUNC_DEF("process", 0, js_sound_process),

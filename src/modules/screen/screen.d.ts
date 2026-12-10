@@ -86,8 +86,54 @@ declare namespace Screen {
     function setParam(param: number, value: number | bigint | AlphaEquation | ScissorBounds): void;
     /** Switches the active GS context and returns its native result code. */
     function switchContext(): number;
+    /** Clip rectangle returned by `getClip()`. */
+    interface ClipRect {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+    }
+
+    /** Offscreen render-to-texture surface resident in GS VRAM. */
+    class RenderTarget {
+        /**
+         * Allocates a power-of-two VRAM render target (`width` 64..1024, `height` 32..1024).
+         * Default `psm` is `Screen.CT32`. Throws if VRAM is full or arguments are invalid.
+         */
+        constructor(width: number, height: number, psm?: number);
+        readonly width: number;
+        readonly height: number;
+        readonly psm: number;
+        readonly vramBytes: number;
+        /** `Screen.NEAREST` or `Screen.LINEAR` (default `LINEAR`). */
+        filter: number;
+        /** Clears this render target with an exact packed RGBA color. */
+        clear(color?: number): void;
+        /**
+         * Copies the accumulated Red channel (0..255) into Alpha (0..0x80) in VRAM
+         * for `CT32` lightmaps before compositing with `Screen.BLEND_MULTIPLY`.
+         */
+        bakeAlpha(): boolean;
+        /** Draws this render target as a texture on the current target. */
+        draw(x: number, y: number, width?: number, height?: number, color?: number): void;
+        /** Releases locked VRAM immediately. */
+        free(): void;
+    }
+
     /** Sends queued graphics commands without waiting for DMA, VIF/GIF completion, or VBlank. */
     function flush(): void;
+    /** Sets the active 2D blend mode (`BLEND_ALPHA`, `BLEND_ADDITIVE`, `BLEND_MULTIPLY`, `BLEND_REPLACE`). */
+    function setBlendMode(mode: number): void;
+    /** Returns the active 2D blend mode. */
+    function getBlendMode(): number;
+    /** Clears the currently bound target (render target or main framebuffer). */
+    function clearTarget(color?: number): void;
+    /** Binds an offscreen `RenderTarget`, or `null` to restore the main framebuffer. */
+    function setRenderTarget(target: RenderTarget | null): void;
+    /** Sets the hardware GS scissor clip rectangle (no arguments resets to full target). */
+    function setClip(x?: number, y?: number, width?: number, height?: number): void;
+    /** Returns the active GS scissor clip rectangle. */
+    function getClip(): ClipRect;
 
     const VRAM_SIZE: number;
     const VRAM_USED_TOTAL: number;
@@ -133,6 +179,12 @@ declare namespace Screen {
     const BLEND_DEFAULT: bigint;
     const BLEND_ADD_NOALPHA: bigint;
     const BLEND_ADD: bigint;
+    const BLEND_ALPHA: number;
+    const BLEND_ADDITIVE: number;
+    const BLEND_MULTIPLY: number;
+    const BLEND_REPLACE: number;
+    const NEAREST: number;
+    const LINEAR: number;
     const NTSC: number;
     const PAL: number;
     const DTV_480p: number;

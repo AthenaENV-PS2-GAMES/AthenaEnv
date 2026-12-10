@@ -7,6 +7,26 @@
 
 #include "ath_screen.h"
 
+static JSClassID render_target_class_id;
+
+static void render_target_finalizer(JSRuntime *rt, JSValue val) {
+    AthenaRenderTarget *target = JS_GetOpaque(val, render_target_class_id);
+    if (target)
+        athena_render_target_destroy(target);
+}
+
+static JSClassDef render_target_class = {
+    "RenderTarget",
+    .finalizer = render_target_finalizer,
+};
+
+static AthenaRenderTarget *render_target_this(JSContext *ctx, JSValueConst val) {
+    AthenaRenderTarget *target = JS_GetOpaque(val, render_target_class_id);
+    if (!target)
+        JS_ThrowTypeError(ctx, "not a Screen.RenderTarget, or it was freed");
+    return target;
+}
+
 static int screen_argc(JSContext *ctx, int argc, int minimum, int maximum,
     const char *name) {
     if (argc < minimum || argc > maximum) {
@@ -372,6 +392,240 @@ static JSValue screen_flush(JSContext *ctx, JSValueConst this_val, int argc,
     return JS_UNDEFINED;
 }
 
+static JSValue screen_set_blend_mode(JSContext *ctx, JSValueConst this_val,
+    int argc, JSValueConst *argv) {
+    int32_t mode;
+    if (!screen_argc(ctx, argc, 1, 1, "Screen.setBlendMode"))
+        return JS_EXCEPTION;
+    if (JS_ToInt32(ctx, &mode, argv[0]))
+        return JS_EXCEPTION;
+    if (mode < ATHENA_BLEND_ALPHA || mode > ATHENA_BLEND_REPLACE)
+        return JS_ThrowRangeError(ctx, "Screen.setBlendMode mode is invalid");
+    if (!getGSGLOBAL())
+        return JS_ThrowInternalError(ctx, "Graphics service is not initialized");
+    athena_graphics_set_blend_mode((AthenaBlendMode)mode);
+    return JS_UNDEFINED;
+}
+
+static JSValue screen_get_blend_mode(JSContext *ctx, JSValueConst this_val,
+    int argc, JSValueConst *argv) {
+    if (!screen_argc(ctx, argc, 0, 0, "Screen.getBlendMode"))
+        return JS_EXCEPTION;
+    return JS_NewInt32(ctx, (int32_t)athena_graphics_get_blend_mode());
+}
+
+static JSValue screen_clear_target(JSContext *ctx, JSValueConst this_val,
+    int argc, JSValueConst *argv) {
+    Color color = GS_SETREG_RGBAQ(0, 0, 0, 0x80, 0);
+    if (!screen_argc(ctx, argc, 0, 1, "Screen.clearTarget"))
+        return JS_EXCEPTION;
+    if (argc == 1 && !screen_color(ctx, argv[0], &color))
+        return JS_EXCEPTION;
+    if (!getGSGLOBAL())
+        return JS_ThrowInternalError(ctx, "Graphics service is not initialized");
+    athena_graphics_clear_target(color);
+    return JS_UNDEFINED;
+}
+
+static JSValue screen_set_render_target(JSContext *ctx, JSValueConst this_val,
+    int argc, JSValueConst *argv) {
+    if (!screen_argc(ctx, argc, 1, 1, "Screen.setRenderTarget"))
+        return JS_EXCEPTION;
+    if (!getGSGLOBAL())
+        return JS_ThrowInternalError(ctx, "Graphics service is not initialized");
+    if (JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) {
+        athena_graphics_set_render_target(NULL);
+        return JS_UNDEFINED;
+    }
+    AthenaRenderTarget *target = render_target_this(ctx, argv[0]);
+    if (!target)
+        return JS_EXCEPTION;
+    athena_graphics_set_render_target(target);
+    return JS_UNDEFINED;
+}
+
+static JSValue screen_set_clip(JSContext *ctx, JSValueConst this_val,
+    int argc, JSValueConst *argv) {
+    int32_t x = 0, y = 0, w = 0, h = 0;
+    if (!screen_argc(ctx, argc, 0, 4, "Screen.setClip"))
+        return JS_EXCEPTION;
+    if (argc != 0 && argc != 4)
+        return JS_ThrowTypeError(ctx, "Screen.setClip expects 0 or 4 arguments");
+    if (argc == 4) {
+        if (JS_ToInt32(ctx, &x, argv[0]) || JS_ToInt32(ctx, &y, argv[1]) ||
+            JS_ToInt32(ctx, &w, argv[2]) || JS_ToInt32(ctx, &h, argv[3]))
+            return JS_EXCEPTION;
+    }
+    athena_view_set_clip(x, y, w, h);
+    return JS_UNDEFINED;
+}
+
+static JSValue screen_get_clip(JSContext *ctx, JSValueConst this_val,
+    int argc, JSValueConst *argv) {
+    int x = 0, y = 0, w = 0, h = 0;
+    JSValue result;
+    if (!screen_argc(ctx, argc, 0, 0, "Screen.getClip"))
+        return JS_EXCEPTION;
+    athena_view_get_clip(&x, &y, &w, &h);
+    result = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, result, "x", JS_NewInt32(ctx, x));
+    JS_SetPropertyStr(ctx, result, "y", JS_NewInt32(ctx, y));
+    JS_SetPropertyStr(ctx, result, "width", JS_NewInt32(ctx, w));
+    JS_SetPropertyStr(ctx, result, "height", JS_NewInt32(ctx, h));
+    return result;
+}
+
+static JSValue js_rt_ctor(JSContext *ctx, JSValueConst new_target, int argc,
+    JSValueConst *argv) {
+    int32_t width, height, psm = GS_PSM_CT32;
+    AthenaRenderTarget *target;
+    JSValue obj, proto;
+
+    if (!screen_argc(ctx, argc, 2, 3, "Screen.RenderTarget"))
+        return JS_EXCEPTION;
+    if (JS_ToInt32(ctx, &width, argv[0]) || JS_ToInt32(ctx, &height, argv[1]))
+        return JS_EXCEPTION;
+    if (argc == 3 && !JS_IsUndefined(argv[2]) && JS_ToInt32(ctx, &psm, argv[2]))
+        return JS_EXCEPTION;
+
+    target = athena_render_target_create(width, height, psm);
+    if (!target)
+        return JS_ThrowInternalError(ctx,
+            "Screen.RenderTarget failed to allocate %dx%d render target in VRAM",
+            (int)width, (int)height);
+
+    if (JS_IsUndefined(new_target)) {
+        obj = JS_NewObjectClass(ctx, (int)render_target_class_id);
+    } else {
+        proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+        if (JS_IsException(proto)) {
+            athena_render_target_destroy(target);
+            return proto;
+        }
+        obj = JS_NewObjectProtoClass(ctx, proto, render_target_class_id);
+        JS_FreeValue(ctx, proto);
+    }
+    if (JS_IsException(obj)) {
+        athena_render_target_destroy(target);
+        return obj;
+    }
+    JS_SetOpaque(obj, target);
+    return obj;
+}
+
+static JSValue js_rt_clear(JSContext *ctx, JSValueConst this_val, int argc,
+    JSValueConst *argv) {
+    AthenaRenderTarget *target = render_target_this(ctx, this_val);
+    Color color = GS_SETREG_RGBAQ(0, 0, 0, 0x80, 0);
+    AthenaRenderTarget *prev;
+    if (!target || !screen_argc(ctx, argc, 0, 1, "RenderTarget.clear"))
+        return JS_EXCEPTION;
+    if (argc == 1 && !screen_color(ctx, argv[0], &color))
+        return JS_EXCEPTION;
+    prev = athena_graphics_get_render_target();
+    if (prev != target)
+        athena_graphics_set_render_target(target);
+    athena_graphics_clear_target(color);
+    if (prev != target)
+        athena_graphics_set_render_target(prev);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_rt_bake_alpha(JSContext *ctx, JSValueConst this_val, int argc,
+    JSValueConst *argv) {
+    AthenaRenderTarget *target = render_target_this(ctx, this_val);
+    if (!target || !screen_argc(ctx, argc, 0, 0, "RenderTarget.bakeAlpha"))
+        return JS_EXCEPTION;
+    return JS_NewBool(ctx, athena_render_target_bake_alpha(target));
+}
+
+static JSValue js_rt_draw(JSContext *ctx, JSValueConst this_val, int argc,
+    JSValueConst *argv) {
+    AthenaRenderTarget *target = render_target_this(ctx, this_val);
+    GSSURFACE *surface;
+    double x = 0.0, y = 0.0, w, h;
+    Color color = GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0);
+
+    if (!target || !screen_argc(ctx, argc, 2, 5, "RenderTarget.draw"))
+        return JS_EXCEPTION;
+    surface = athena_render_target_surface(target);
+    if (!surface)
+        return JS_ThrowInternalError(ctx, "RenderTarget surface is not valid");
+    w = (double)surface->Width;
+    h = (double)surface->Height;
+    if (JS_ToFloat64(ctx, &x, argv[0]) || JS_ToFloat64(ctx, &y, argv[1]))
+        return JS_EXCEPTION;
+    if (argc >= 3 && !JS_IsUndefined(argv[2]) && JS_ToFloat64(ctx, &w, argv[2]))
+        return JS_EXCEPTION;
+    if (argc >= 4 && !JS_IsUndefined(argv[3]) && JS_ToFloat64(ctx, &h, argv[3]))
+        return JS_EXCEPTION;
+    if (argc >= 5 && !JS_IsUndefined(argv[4]) && !screen_color(ctx, argv[4], &color))
+        return JS_EXCEPTION;
+
+    draw_image(surface, (float)x, (float)y, (float)w, (float)h,
+        0.0f, 0.0f, (float)surface->Width, (float)surface->Height, color);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_rt_free(JSContext *ctx, JSValueConst this_val, int argc,
+    JSValueConst *argv) {
+    AthenaRenderTarget *target = render_target_this(ctx, this_val);
+    if (!target || !screen_argc(ctx, argc, 0, 0, "RenderTarget.free"))
+        return JS_EXCEPTION;
+    JS_SetOpaque((JSValue)this_val, NULL);
+    athena_render_target_destroy(target);
+    return JS_UNDEFINED;
+}
+
+enum {
+    RT_PROP_WIDTH,
+    RT_PROP_HEIGHT,
+    RT_PROP_PSM,
+    RT_PROP_VRAM_BYTES,
+    RT_PROP_FILTER,
+};
+
+static JSValue js_rt_get(JSContext *ctx, JSValueConst this_val, int magic) {
+    AthenaRenderTarget *target = render_target_this(ctx, this_val);
+    if (!target)
+        return JS_EXCEPTION;
+    switch (magic) {
+        case RT_PROP_WIDTH: return JS_NewInt32(ctx, athena_render_target_width(target));
+        case RT_PROP_HEIGHT: return JS_NewInt32(ctx, athena_render_target_height(target));
+        case RT_PROP_PSM: return JS_NewInt32(ctx, athena_render_target_psm(target));
+        case RT_PROP_VRAM_BYTES: return JS_NewUint32(ctx, athena_render_target_vram_bytes(target));
+        case RT_PROP_FILTER: return JS_NewUint32(ctx, athena_render_target_get_filter(target));
+        default: return JS_UNDEFINED;
+    }
+}
+
+static JSValue js_rt_set(JSContext *ctx, JSValueConst this_val, JSValueConst val,
+    int magic) {
+    AthenaRenderTarget *target = render_target_this(ctx, this_val);
+    uint32_t filter;
+    if (!target)
+        return JS_EXCEPTION;
+    if (magic == RT_PROP_FILTER) {
+        if (JS_ToUint32(ctx, &filter, val))
+            return JS_EXCEPTION;
+        athena_render_target_set_filter(target, filter);
+        return JS_UNDEFINED;
+    }
+    return JS_UNDEFINED;
+}
+
+static const JSCFunctionListEntry rt_proto[] = {
+    JS_CFUNC_DEF("clear", 1, js_rt_clear),
+    JS_CFUNC_DEF("bakeAlpha", 0, js_rt_bake_alpha),
+    JS_CFUNC_DEF("draw", 5, js_rt_draw),
+    JS_CFUNC_DEF("free", 0, js_rt_free),
+    JS_CGETSET_MAGIC_DEF("width", js_rt_get, NULL, RT_PROP_WIDTH),
+    JS_CGETSET_MAGIC_DEF("height", js_rt_get, NULL, RT_PROP_HEIGHT),
+    JS_CGETSET_MAGIC_DEF("psm", js_rt_get, NULL, RT_PROP_PSM),
+    JS_CGETSET_MAGIC_DEF("vramBytes", js_rt_get, NULL, RT_PROP_VRAM_BYTES),
+    JS_CGETSET_MAGIC_DEF("filter", js_rt_get, js_rt_set, RT_PROP_FILTER),
+};
+
 static const JSCFunctionListEntry screen_funcs[] = {
     JS_CFUNC_DEF("flip", 0, screen_flip),
     JS_CFUNC_DEF("clear", 1, screen_clear),
@@ -390,6 +644,18 @@ static const JSCFunctionListEntry screen_funcs[] = {
     JS_CFUNC_DEF("setParam", 2, screen_set_param),
     JS_CFUNC_DEF("switchContext", 0, js_screen_switch_context),
     JS_CFUNC_DEF("flush", 0, screen_flush),
+    JS_CFUNC_DEF("setBlendMode", 1, screen_set_blend_mode),
+    JS_CFUNC_DEF("getBlendMode", 0, screen_get_blend_mode),
+    JS_CFUNC_DEF("clearTarget", 1, screen_clear_target),
+    JS_CFUNC_DEF("setRenderTarget", 1, screen_set_render_target),
+    JS_CFUNC_DEF("setClip", 4, screen_set_clip),
+    JS_CFUNC_DEF("getClip", 0, screen_get_clip),
+    JS_PROP_INT32_DEF("BLEND_ALPHA", ATHENA_BLEND_ALPHA, JS_PROP_CONFIGURABLE),
+    JS_PROP_INT32_DEF("BLEND_ADDITIVE", ATHENA_BLEND_ADDITIVE, JS_PROP_CONFIGURABLE),
+    JS_PROP_INT32_DEF("BLEND_MULTIPLY", ATHENA_BLEND_MULTIPLY, JS_PROP_CONFIGURABLE),
+    JS_PROP_INT32_DEF("BLEND_REPLACE", ATHENA_BLEND_REPLACE, JS_PROP_CONFIGURABLE),
+    JS_PROP_INT32_DEF("NEAREST", GS_FILTER_NEAREST, JS_PROP_CONFIGURABLE),
+    JS_PROP_INT32_DEF("LINEAR", GS_FILTER_LINEAR, JS_PROP_CONFIGURABLE),
     JS_PROP_INT32_DEF("VRAM_SIZE", VRAM_SIZE, JS_PROP_CONFIGURABLE),
     JS_PROP_INT32_DEF("VRAM_USED_TOTAL", VRAM_USED_TOTAL, JS_PROP_CONFIGURABLE),
     JS_PROP_INT32_DEF("VRAM_USED_STATIC", VRAM_USED_STATIC, JS_PROP_CONFIGURABLE),
@@ -458,12 +724,25 @@ static const JSCFunctionListEntry screen_funcs[] = {
 };
 
 static int screen_module_init(JSContext *ctx, JSModuleDef *module) {
+    JSValue proto, ctor;
     graphics_service_init();
+    if (athena_register_class(ctx, &render_target_class_id, &render_target_class) < 0)
+        return -1;
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, proto, rt_proto, countof(rt_proto));
+    JS_SetClassProto(ctx, render_target_class_id, proto);
+    ctor = JS_NewCFunction2(ctx, js_rt_ctor, "RenderTarget", 2, JS_CFUNC_constructor, 0);
+    JS_SetConstructor(ctx, ctor, proto);
+    JS_SetModuleExport(ctx, module, "RenderTarget", ctor);
     return JS_SetModuleExportList(ctx, module, screen_funcs,
         countof(screen_funcs));
 }
 
 JSModuleDef *athena_screen_init(JSContext *ctx) {
-    return athena_push_module(ctx, screen_module_init, screen_funcs,
+    JSModuleDef *m = athena_push_module(ctx, screen_module_init, screen_funcs,
         countof(screen_funcs), "Screen");
+    if (!m)
+        return NULL;
+    JS_AddModuleExport(ctx, m, "RenderTarget");
+    return m;
 }

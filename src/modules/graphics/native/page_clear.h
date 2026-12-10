@@ -4,14 +4,14 @@
 #include <athena/graphics.h>
 #include <athena/graphics/owl_packet.h>
 
-static void owl_page_clear(GSCONTEXT *ctx, Color color, uint64_t test,
-    uint64_t xyoffset)
+static void owl_page_clear_dims(GSCONTEXT *ctx, int width, int height,
+    Color color, uint64_t test, uint64_t xyoffset)
 {
     owl_controller *controller = owl_get_controller();
-    if (!ctx || ctx->Width <= 0 || ctx->Height <= 0 ||
+    if (!ctx || width <= 0 || height <= 0 ||
         controller->size <= 12) return;
-    size_t columns = ((size_t)ctx->Width + 63) / 64;
-    size_t rows = ((size_t)ctx->Height + 31) / 32;
+    size_t columns = ((size_t)width + 63) / 64;
+    size_t rows = ((size_t)height + 31) / 32;
     size_t pages = columns * rows;
     size_t capacity = controller->size - 12; /* 11 header QWs + END. */
     for (size_t first = 0; first < pages;) {
@@ -44,5 +44,12 @@ static void owl_page_clear(GSCONTEXT *ctx, Color color, uint64_t test,
         owl_add_tag(packet, GS_XYOFFSET_1 + ctx->PrimContext, xyoffset);
         first += count;
     }
+}
+
+static void owl_page_clear(GSCONTEXT *ctx, Color color, uint64_t test,
+    uint64_t xyoffset)
+{
+    if (!ctx) return;
+    owl_page_clear_dims(ctx, ctx->Width, ctx->Height, color, test, xyoffset);
 }
 #endif

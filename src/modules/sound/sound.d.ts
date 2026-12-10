@@ -114,6 +114,12 @@ declare namespace Sound {
         fade?: number;
     }
 
+    /** Native 14-bit SPU2 left/right voice levels (0..0x3FFF). */
+    interface SpuLevels {
+        left: number;
+        right: number;
+    }
+
     /** Number of SPU2 voices available to sound effects (24). */
     const CHANNELS: number;
 
@@ -127,6 +133,17 @@ declare namespace Sound {
      */
     function setSfxVolume(volume: number): void;
     function getSfxVolume(): number;
+    /**
+     * Sets independent left/right gains (0.0..1.0, clamped, scaled by master
+     * SFX volume) directly on SPU2 voice `channel` (0-23) at 14-bit SPU2
+     * resolution (0..0x3FFF).
+     */
+    function setChannelLevelsF(channel: number, left: number, right: number): void;
+    /**
+     * Returns the last native 14-bit SPU2 levels (0..0x3FFF) applied to
+     * `channel` (0-23), or `null` if none were applied yet.
+     */
+    function getChannelSpuLevels(channel: number): SpuLevels | null;
     /** A channel (0-23) no sound effect is playing on, or -1 if all are busy. */
     function findChannel(): number;
     /** SPU2 sample memory use. */
@@ -253,6 +270,15 @@ declare namespace Sound {
          */
         play(channel?: number): number;
         /**
+         * Plays on `channel` (0-23, or `-1`/omitted for any free channel) with
+         * independent per-voice `gain` (0.0..1.0) and `pan` (-1.0..1.0) at
+         * native 14-bit SPU2 resolution without mutating this `Sfx`'s default
+         * volume/pan.
+         */
+        playEx(channel?: number, gain?: number, pan?: number): number;
+        /** Sets the default high-precision float gain (0.0..1.0, clamped). */
+        setVolumeF(gain: number): void;
+        /**
          * Whether this sample is still playing on `channel`. A looping
          * sample plays until `stop()`, `free()` or `IOP.reset()`.
          */
@@ -270,8 +296,12 @@ declare namespace Sound {
         free(): void;
         /** 0 to 100, applied on the next `play()`. Default 100. */
         volume: number;
+        /** High-precision float gain (0.0 to 1.0, clamped). Default 1.0. */
+        gain: number;
         /** -100 (left) to 100 (right), applied on the next `play()`. Default 0. */
         pan: number;
+        /** High-precision float pan (-1.0 left to 1.0 right, clamped). Default 0.0. */
+        panF: number;
         /** Whether the sample was encoded to loop (`wav2adp -L`); read-only. */
         readonly loop: boolean;
         /**

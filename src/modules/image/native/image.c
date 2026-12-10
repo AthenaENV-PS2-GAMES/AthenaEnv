@@ -341,12 +341,22 @@ AthenaImage *athena_image_wrap(GSSURFACE *surface, bool delayed)
 	image->owns_surface = false;
 	image->delayed = delayed;
 	image->loaded = true;
+	image->status = ATHENA_IMAGE_STATUS_READY;
 	image->width = (float)surface->Width;
 	image->height = (float)surface->Height;
 	image->endx = image->width;
 	image->endy = image->height;
 	image->color = 0x80808080;
 	return image;
+}
+
+AthenaImage *athena_image_from_render_target(AthenaRenderTarget *rt)
+{
+	GSSURFACE *surface = athena_render_target_surface(rt);
+
+	if (!surface)
+		return NULL;
+	return athena_image_wrap(surface, false);
 }
 
 AthenaImage *athena_image_create_indexed_borrowed(unsigned width, unsigned height,

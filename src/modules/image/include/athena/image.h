@@ -85,6 +85,13 @@ AthenaImage *athena_image_create_empty(bool delayed);
 int athena_image_load_path(AthenaImage *image, const char *path);
 AthenaImage *athena_image_wrap(GSSURFACE *surface, bool delayed);
 /*
+ * Wraps an AthenaRenderTarget's VRAM surface as an AthenaImage so it can be
+ * drawn with athena_image_draw(), athena_image_draw_list(), etc. The returned
+ * image does not own the render target's VRAM: destroy the image before or
+ * independently of athena_render_target_destroy().
+ */
+AthenaImage *athena_image_from_render_target(AthenaRenderTarget *rt);
+/*
  * Main thread. T4 packs the low nibble first; T8 uses GS CSM1 palette order.
  * CLUT entries are CT32 RGBA with GS alpha in 0..128. Both pointers must be
  * 128-byte aligned. Pixel capacity includes padding to a 16-byte DMA unit.

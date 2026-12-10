@@ -17,6 +17,7 @@
 
 #define ATHENA_SOUND_CHANNELS 24
 #define ATHENA_SOUND_MAX_VOLUME 100
+#define ATHENA_SOUND_SPU_MAX_VOLUME 0x3FFF
 #define ATHENA_SOUND_MIN_PAN (-100)
 #define ATHENA_SOUND_MAX_PAN 100
 /* Longest fade accepted by play/pause/stop, in milliseconds. */
@@ -196,6 +197,14 @@ struct AthenaJob *athena_sfx_job_core(AthenaSfxJob *job);
  */
 int athena_sfx_play(AthenaSfx *sfx, int channel);
 /*
+ * Plays on `channel` (0..23), or on a free channel when `channel` is < 0,
+ * applying an independent per-voice `gain` (0.0f..1.0f, clamped) and `pan`
+ * (-1.0f..1.0f, clamped) directly at native 14-bit SPU2 resolution (0..0x3FFF)
+ * without mutating `sfx`'s own default volume/pan. Multiple simultaneous voices
+ * playing the same AthenaSfx keep independent levels per channel.
+ */
+int athena_sfx_play_ex(AthenaSfx *sfx, int channel, float gain, float pan);
+/*
  * 1 playing, 0 not playing, < 0 AthenaSoundResult. A looping sample plays
  * until stopped, freed or replaced (the SPU2 flags a loop as ended after
  * its first pass, so this is tracked on the EE).
@@ -215,8 +224,18 @@ int athena_sfx_get_rate(const AthenaSfx *sfx);
 bool athena_sfx_get_loop(const AthenaSfx *sfx);
 int athena_sfx_get_volume(const AthenaSfx *sfx);
 int athena_sfx_set_volume(AthenaSfx *sfx, int volume);
+/*
+ * High-precision float gain (0.0f..1.0f, safely clamped) mapped directly to
+ * native 14-bit SPU2 voice volume (0..0x3FFF) without intermediate 0..100
+ * rounding.
+ */
+void athena_sfx_set_volume_f(AthenaSfx *sfx, float gain);
+float athena_sfx_get_volume_f(const AthenaSfx *sfx);
 int athena_sfx_get_pan(const AthenaSfx *sfx);
 int athena_sfx_set_pan(AthenaSfx *sfx, int pan);
+/* High-precision float pan (-1.0f left .. 0.0f center .. 1.0f right, clamped). */
+void athena_sfx_set_pan_f(AthenaSfx *sfx, float pan);
+float athena_sfx_get_pan_f(const AthenaSfx *sfx);
 
 /*
  * Volume (0..100, scaled by the master volume) and pan (-100..100) of the
@@ -226,6 +245,18 @@ int athena_sfx_set_pan(AthenaSfx *sfx, int pan);
  * are not changed.
  */
 int athena_sfx_set_channel_levels(AthenaSfx *sfx, int channel, int volume, int pan);
+/*
+ * Sets independent left and right gains (0.0f..1.0f, safely clamped, scaled by
+ * the SFX master volume) directly on SPU2 voice `channel` (0..23) at native
+ * 14-bit SPU2 resolution (0..0x3FFF). Safe no-op if `channel` is out of range
+ * or audsrv is not ready.
+ */
+void athena_sfx_set_channel_levels_f(int channel, float left, float right);
+/*
+ * Queries the last native 14-bit SPU2 levels (0..0x3FFF) applied to `channel`.
+ * Returns 1 when known, 0 when not yet applied, or ATHENA_SOUND_ERR_ARGS.
+ */
+int athena_sfx_get_channel_spu_levels(int channel, int *left, int *right);
 /*
  * Identity of the voice `sfx` is sounding on `channel`: a nonzero token that changes every time the
  * channel starts a sample, or 0 when `sfx` does not own a sounding voice there (ended, stopped,

@@ -1,6 +1,7 @@
 #include <limits.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 
 #include <kernel.h>
 #include <delaythread.h>
+#include <sifrpc.h>
 #include <audsrv.h>
 
 #include <athena/debug.h>
@@ -50,6 +52,9 @@ typedef struct {
 #define ADPCM_MAX_SIZE (SPU_SAMPLE_END - SPU_SAMPLE_BASE + ADPCM_HEADER_SIZE)
 /* Not yet sent to the channel: forces the first volume/pan update. */
 #define CHANNEL_LEVEL_UNKNOWN INT_MIN
+/* audsrv IOP RPC server ID and native 14-bit SPU2 ADPCM volume command. */
+#define AUDSRV_IRX_RPC_ID 0x0870884Eu
+#define AUDSRV_RPC_SET_ADPCM_VOL 0x0019
 
 struct AthenaSfx {
     /* Its address is the sample id on the IOP side: it must not move. */
@@ -71,8 +76,8 @@ struct AthenaSfx {
     uint32_t spu_size;
     uint32_t samples;
     int rate;
-    int volume;
-    int pan;
+    float gain;
+    float pan_f;
     bool loop;
 };
 
@@ -80,11 +85,21 @@ static bool stereo_warned;
 
 static AthenaSfx *channel_owner[ATHENA_SOUND_CHANNELS];
 static uint32_t channel_generation[ATHENA_SOUND_CHANNELS];
-static int channel_volume[ATHENA_SOUND_CHANNELS];
-static int channel_pan[ATHENA_SOUND_CHANNELS];
+/* Pre-master per-channel linear gains (0.0f..1.0f) for independent voices. */
+static float channel_left_gain[ATHENA_SOUND_CHANNELS];
+static float channel_right_gain[ATHENA_SOUND_CHANNELS];
+/* Last 14-bit SPU2 volumes (0..0x3FFF) sent to audsrv.irx per channel. */
+static int channel_spu_left[ATHENA_SOUND_CHANNELS];
+static int channel_spu_right[ATHENA_SOUND_CHANNELS];
 /* Muted by stop(): the voice may still run, but it no longer counts. */
 static bool channel_stopped[ATHENA_SOUND_CHANNELS];
 static int master_volume = ATHENA_SOUND_MAX_VOLUME;
+static float master_gain = 1.0f;
+
+/* Direct SIF RPC client to audsrv.irx for full 14-bit SPU2 voice volume. */
+static SifRpcClientData_t sfx_rpc_cd __attribute__((aligned(64)));
+static int sfx_rpc_buf[16] __attribute__((aligned(64)));
+static uint32_t sfx_rpc_generation;
 
 /*
  * audsrv appends each sample after the last one (tail) and only moves the
@@ -101,9 +116,116 @@ static uint32_t ee_evictions;
 
 static void sfx_forget_channel_levels(void) {
     for (int i = 0; i < ATHENA_SOUND_CHANNELS; i++) {
-        channel_volume[i] = CHANNEL_LEVEL_UNKNOWN;
-        channel_pan[i] = CHANNEL_LEVEL_UNKNOWN;
+        channel_left_gain[i] = 0.0f;
+        channel_right_gain[i] = 0.0f;
+        channel_spu_left[i] = CHANNEL_LEVEL_UNKNOWN;
+        channel_spu_right[i] = CHANNEL_LEVEL_UNKNOWN;
     }
+    sfx_rpc_generation = 0;
+}
+
+static float sfx_clamp_gain(float gain) {
+    if (!isfinite(gain) || gain <= 0.0f)
+        return 0.0f;
+    if (gain >= 1.0f)
+        return 1.0f;
+    return gain;
+}
+
+static float sfx_clamp_pan_f(float pan) {
+    if (!isfinite(pan))
+        return 0.0f;
+    if (pan <= -1.0f)
+        return -1.0f;
+    if (pan >= 1.0f)
+        return 1.0f;
+    return pan;
+}
+
+static int sfx_gain_to_spu(float gain) {
+    float clamped = sfx_clamp_gain(gain);
+    int spu = (int)(clamped * (float)ATHENA_SOUND_SPU_MAX_VOLUME + 0.5f);
+    if (spu < 0)
+        spu = 0;
+    if (spu > ATHENA_SOUND_SPU_MAX_VOLUME)
+        spu = ATHENA_SOUND_SPU_MAX_VOLUME;
+    return spu;
+}
+
+static void sfx_gain_pan_to_lr(float gain, float pan, float *left, float *right) {
+    gain = sfx_clamp_gain(gain);
+    pan = sfx_clamp_pan_f(pan);
+    if (pan < 0.0f) {
+        *left = gain;
+        *right = gain * (1.0f + pan);
+    } else if (pan > 0.0f) {
+        *left = gain * (1.0f - pan);
+        *right = gain;
+    } else {
+        *left = gain;
+        *right = gain;
+    }
+}
+
+static bool sfx_rpc_ensure_bound(void) {
+    uint32_t gen = sound_iop_generation();
+    if (!athena_sound_ready() || gen == 0)
+        return false;
+    if (sfx_rpc_generation == gen && sfx_rpc_cd.server != NULL)
+        return true;
+    memset(&sfx_rpc_cd, 0, sizeof(sfx_rpc_cd));
+    for (int tries = 0; tries < 100; tries++) {
+        if (SifBindRpc(&sfx_rpc_cd, AUDSRV_IRX_RPC_ID, 0) < 0)
+            return false;
+        if (sfx_rpc_cd.server != NULL) {
+            sfx_rpc_generation = gen;
+            return true;
+        }
+        DelayThread(1000);
+    }
+    return false;
+}
+
+/*
+ * Sends native 14-bit SPU2 left/right voice volumes (0..0x3FFF) directly to
+ * audsrv.irx (AUDSRV_SET_ADPCM_VOL), bypassing libaudsrv's 26-step 0..100 table.
+ */
+static void sfx_send_spu_levels(int channel, int spu_left, int spu_right) {
+    if (spu_left < 0) spu_left = 0;
+    if (spu_left > ATHENA_SOUND_SPU_MAX_VOLUME) spu_left = ATHENA_SOUND_SPU_MAX_VOLUME;
+    if (spu_right < 0) spu_right = 0;
+    if (spu_right > ATHENA_SOUND_SPU_MAX_VOLUME) spu_right = ATHENA_SOUND_SPU_MAX_VOLUME;
+
+    if (channel_spu_left[channel] == spu_left && channel_spu_right[channel] == spu_right)
+        return;
+
+    if (sfx_rpc_ensure_bound()) {
+        sfx_rpc_buf[0] = channel;
+        sfx_rpc_buf[1] = spu_left;
+        sfx_rpc_buf[2] = spu_right;
+        if (SifCallRpc(&sfx_rpc_cd, AUDSRV_RPC_SET_ADPCM_VOL, 0,
+                sfx_rpc_buf, 12, sfx_rpc_buf, 4, NULL, NULL) >= 0) {
+            channel_spu_left[channel] = spu_left;
+            channel_spu_right[channel] = spu_right;
+            return;
+        }
+    }
+    /* Fallback to libaudsrv if RPC bind/call unexpectedly failed. */
+    int vol = ((spu_left > spu_right ? spu_left : spu_right) * ATHENA_SOUND_MAX_VOLUME +
+        ATHENA_SOUND_SPU_MAX_VOLUME / 2) / ATHENA_SOUND_SPU_MAX_VOLUME;
+    audsrv_adpcm_set_volume_and_pan(channel, vol, 0);
+    channel_spu_left[channel] = spu_left;
+    channel_spu_right[channel] = spu_right;
+}
+
+static void sfx_apply_channel_lr(int channel, float left, float right) {
+    left = sfx_clamp_gain(left);
+    right = sfx_clamp_gain(right);
+    channel_left_gain[channel] = left;
+    channel_right_gain[channel] = right;
+    sfx_send_spu_levels(channel,
+        sfx_gain_to_spu(left * master_gain),
+        sfx_gain_to_spu(right * master_gain));
 }
 
 static uint32_t sfx_next_address(void) {
@@ -397,7 +519,8 @@ static AthenaSfx *sfx_new(const char *path) {
         free(sfx);
         return NULL;
     }
-    sfx->volume = ATHENA_SOUND_MAX_VOLUME;
+    sfx->gain = 1.0f;
+    sfx->pan_f = 0.0f;
     return sfx;
 }
 
@@ -722,9 +845,9 @@ static bool sfx_channel_sounding(int channel) {
  * something else.
  */
 static void sfx_silence_channel(int channel) {
-    audsrv_adpcm_set_volume_and_pan(channel, 0, 0);
-    channel_volume[channel] = 0;
-    channel_pan[channel] = 0;
+    channel_left_gain[channel] = 0.0f;
+    channel_right_gain[channel] = 0.0f;
+    sfx_send_spu_levels(channel, 0, 0);
 }
 
 void athena_sfx_destroy(AthenaSfx *sfx) {
@@ -787,25 +910,11 @@ int athena_sfx_find_channel(void) {
     return -1;
 }
 
-static int sfx_effective_volume(const AthenaSfx *sfx) {
-    return (sfx->volume * master_volume + ATHENA_SOUND_MAX_VOLUME / 2) / ATHENA_SOUND_MAX_VOLUME;
-}
-
-static void sfx_apply_levels(const AthenaSfx *sfx, int channel) {
-    int volume = sfx_effective_volume(sfx);
-
-    if (channel_volume[channel] != volume || channel_pan[channel] != sfx->pan) {
-        audsrv_adpcm_set_volume_and_pan(channel, volume, sfx->pan);
-        channel_volume[channel] = volume;
-        channel_pan[channel] = sfx->pan;
-    }
-}
-
 /* Returns the channel, -1 when it is busy, or an AthenaSoundResult. */
-static int sfx_start(AthenaSfx *sfx, int channel) {
+static int sfx_start_lr(AthenaSfx *sfx, int channel, float left, float right) {
     int result;
 
-    sfx_apply_levels(sfx, channel);
+    sfx_apply_channel_lr(channel, left, right);
     result = audsrv_ch_play_adpcm(channel, &sfx->adpcm);
     if (result == channel) {
         channel_owner[channel] = sfx;
@@ -820,7 +929,8 @@ static int sfx_start(AthenaSfx *sfx, int channel) {
     return ATHENA_SOUND_ERR_IOP;
 }
 
-int athena_sfx_play(AthenaSfx *sfx, int channel) {
+int athena_sfx_play_ex(AthenaSfx *sfx, int channel, float gain, float pan) {
+    float left, right;
     int result;
 
     if (!sfx || channel >= ATHENA_SOUND_CHANNELS)
@@ -828,9 +938,10 @@ int athena_sfx_play(AthenaSfx *sfx, int channel) {
     result = sfx_ensure_resident(sfx);
     if (result < 0)
         return result;
+    sfx_gain_pan_to_lr(gain, pan, &left, &right);
     /* audsrv would re-key a loop past its first pass: for us it is busy. */
     if (channel >= 0)
-        return sfx_channel_idle(channel) ? sfx_start(sfx, channel) : -1;
+        return sfx_channel_idle(channel) ? sfx_start_lr(sfx, channel, left, right) : -1;
 
     /*
      * A channel may still be busy with a sample that was freed while it
@@ -839,11 +950,17 @@ int athena_sfx_play(AthenaSfx *sfx, int channel) {
     for (int i = 0; i < ATHENA_SOUND_CHANNELS; i++) {
         if (!sfx_channel_idle(i))
             continue;
-        result = sfx_start(sfx, i);
+        result = sfx_start_lr(sfx, i, left, right);
         if (result != -1)
             return result;
     }
     return -1;
+}
+
+int athena_sfx_play(AthenaSfx *sfx, int channel) {
+    if (!sfx)
+        return ATHENA_SOUND_ERR_ARGS;
+    return athena_sfx_play_ex(sfx, channel, sfx->gain, sfx->pan_f);
 }
 
 int athena_sfx_is_playing(AthenaSfx *sfx, int channel) {
@@ -887,28 +1004,58 @@ bool athena_sfx_get_loop(const AthenaSfx *sfx) {
 }
 
 int athena_sfx_get_volume(const AthenaSfx *sfx) {
-    return sfx ? sfx->volume : 0;
+    if (!sfx)
+        return 0;
+    return (int)(sfx->gain * (float)ATHENA_SOUND_MAX_VOLUME + 0.5f);
 }
 
 int athena_sfx_set_volume(AthenaSfx *sfx, int volume) {
     if (!sfx || volume < 0 || volume > ATHENA_SOUND_MAX_VOLUME)
         return ATHENA_SOUND_ERR_ARGS;
-    sfx->volume = volume;
+    sfx->gain = (float)volume / (float)ATHENA_SOUND_MAX_VOLUME;
     return ATHENA_SOUND_OK;
 }
 
+void athena_sfx_set_volume_f(AthenaSfx *sfx, float gain) {
+    if (!sfx)
+        return;
+    sfx->gain = sfx_clamp_gain(gain);
+}
+
+float athena_sfx_get_volume_f(const AthenaSfx *sfx) {
+    return sfx ? sfx->gain : 0.0f;
+}
+
 int athena_sfx_set_channel_levels(AthenaSfx *sfx, int channel, int volume, int pan) {
+    float left, right;
+
     if (!sfx || channel < 0 || channel >= ATHENA_SOUND_CHANNELS || volume < 0 ||
         volume > ATHENA_SOUND_MAX_VOLUME || pan < ATHENA_SOUND_MIN_PAN || pan > ATHENA_SOUND_MAX_PAN)
         return ATHENA_SOUND_ERR_ARGS;
     if (channel_owner[channel] != sfx || !sfx_channel_sounding(channel))
         return 0;
-    volume = (volume * master_volume + ATHENA_SOUND_MAX_VOLUME / 2) / ATHENA_SOUND_MAX_VOLUME;
-    if (channel_volume[channel] != volume || channel_pan[channel] != pan) {
-        audsrv_adpcm_set_volume_and_pan(channel, volume, pan);
-        channel_volume[channel] = volume;
-        channel_pan[channel] = pan;
-    }
+    sfx_gain_pan_to_lr((float)volume / (float)ATHENA_SOUND_MAX_VOLUME,
+        (float)pan / (float)ATHENA_SOUND_MAX_PAN, &left, &right);
+    sfx_apply_channel_lr(channel, left, right);
+    return 1;
+}
+
+void athena_sfx_set_channel_levels_f(int channel, float left, float right) {
+    if (channel < 0 || channel >= ATHENA_SOUND_CHANNELS || !athena_sound_ready())
+        return;
+    sfx_apply_channel_lr(channel, left, right);
+}
+
+int athena_sfx_get_channel_spu_levels(int channel, int *left, int *right) {
+    if (channel < 0 || channel >= ATHENA_SOUND_CHANNELS)
+        return ATHENA_SOUND_ERR_ARGS;
+    if (channel_spu_left[channel] == CHANNEL_LEVEL_UNKNOWN ||
+        channel_spu_right[channel] == CHANNEL_LEVEL_UNKNOWN)
+        return 0;
+    if (left)
+        *left = channel_spu_left[channel];
+    if (right)
+        *right = channel_spu_right[channel];
     return 1;
 }
 
@@ -921,26 +1068,39 @@ uint32_t athena_sfx_voice_token(const AthenaSfx *sfx, int channel) {
 }
 
 int athena_sfx_get_pan(const AthenaSfx *sfx) {
-    return sfx ? sfx->pan : 0;
+    if (!sfx)
+        return 0;
+    return (int)lroundf(sfx->pan_f * (float)ATHENA_SOUND_MAX_PAN);
 }
 
 int athena_sfx_set_pan(AthenaSfx *sfx, int pan) {
     if (!sfx || pan < ATHENA_SOUND_MIN_PAN || pan > ATHENA_SOUND_MAX_PAN)
         return ATHENA_SOUND_ERR_ARGS;
-    sfx->pan = pan;
+    sfx->pan_f = (float)pan / (float)ATHENA_SOUND_MAX_PAN;
     return ATHENA_SOUND_OK;
+}
+
+void athena_sfx_set_pan_f(AthenaSfx *sfx, float pan) {
+    if (!sfx)
+        return;
+    sfx->pan_f = sfx_clamp_pan_f(pan);
+}
+
+float athena_sfx_get_pan_f(const AthenaSfx *sfx) {
+    return sfx ? sfx->pan_f : 0.0f;
 }
 
 int athena_sfx_set_master_volume(int volume) {
     if (volume < 0 || volume > ATHENA_SOUND_MAX_VOLUME)
         return ATHENA_SOUND_ERR_ARGS;
     master_volume = volume;
+    master_gain = (float)volume / (float)ATHENA_SOUND_MAX_VOLUME;
     if (!athena_sound_ready())
         return ATHENA_SOUND_OK;
-    /* Voices still sounding follow at once; the others on their next play(). */
+    /* Voices still sounding follow at once while preserving independent per-channel levels. */
     for (int i = 0; i < ATHENA_SOUND_CHANNELS; i++) {
         if (sfx_channel_sounding(i))
-            sfx_apply_levels(channel_owner[i], i);
+            sfx_apply_channel_lr(i, channel_left_gain[i], channel_right_gain[i]);
     }
     return ATHENA_SOUND_OK;
 }

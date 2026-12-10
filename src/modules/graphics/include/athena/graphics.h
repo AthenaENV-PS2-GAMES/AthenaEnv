@@ -313,6 +313,86 @@ void flush_gs_texcache();
 #define GS_ALPHA_BLEND_NORMAL         (ALPHA_EQUATION(SRC_RGB, DST_RGB, SRC_ALPHA, DST_ALPHA, 0x00))
 #define GS_ALPHA_BLEND_ADD_NOALPHA    (ALPHA_EQUATION(SRC_RGB, ZERO_RGB, ALPHA_FIX, DST_ALPHA, 0x80))
 #define GS_ALPHA_BLEND_ADD            (ALPHA_EQUATION(SRC_RGB, ZERO_RGB, SRC_ALPHA, DST_ALPHA, 0x00))
+/*
+ * Multiplicative modulation on the PS2 GS: Output = ((Cd - 0) * As) >> 7 + 0 = Cd * (As / 128).
+ * Note: the GS ALPHA_1 unit takes a scalar C factor (As, Ad or FIX), so lightmap
+ * compositing modulates destination RGB by the source texture's Alpha channel (0x00..0x80).
+ * For RGB lightmaps built with ATHENA_BLEND_ADDITIVE in an AthenaRenderTarget, call
+ * athena_render_target_bake_alpha(rt) first to copy accumulated intensity into Alpha.
+ */
+#define GS_ALPHA_BLEND_MULTIPLY       (ALPHA_EQUATION(DST_RGB, ZERO_RGB, SRC_ALPHA, ZERO_RGB, 0x00))
+/* Direct copy: Output = ((Cs - 0) * 0x80) >> 7 + 0 = Cs (paired with ABE = 0). */
+#define GS_ALPHA_BLEND_REPLACE        (ALPHA_EQUATION(SRC_RGB, ZERO_RGB, ALPHA_FIX, ZERO_RGB, 0x80))
+
+/*
+ * 2D blend modes for the GS pipeline.
+ * Restored to ATHENA_BLEND_ALPHA automatically on frame flips (setactive).
+ *
+ * GS ALPHA_1 equation: Output = (((A - B) * C) >> 7) + D
+ *   - ATHENA_BLEND_ALPHA:    A=SRC_RGB, B=DST_RGB,  C=SRC_ALPHA, D=DST_RGB,  FIX=0x00, ABE=1 -> Cs*As + Cd*(1-As)
+ *   - ATHENA_BLEND_ADDITIVE: A=SRC_RGB, B=ZERO_RGB, C=SRC_ALPHA, D=DST_RGB,  FIX=0x00, ABE=1 -> Cs*As + Cd
+ *   - ATHENA_BLEND_MULTIPLY: A=DST_RGB, B=ZERO_RGB, C=SRC_ALPHA, D=ZERO_RGB, FIX=0x00, ABE=1 -> (Cd*As) >> 7
+ *   - ATHENA_BLEND_REPLACE:  A=SRC_RGB, B=ZERO_RGB, C=ALPHA_FIX, D=ZERO_RGB, FIX=0x80, ABE=0 -> Cs (no blend)
+ */
+typedef enum {
+	ATHENA_BLEND_ALPHA = 0,
+	ATHENA_BLEND_ADDITIVE = 1,
+	ATHENA_BLEND_MULTIPLY = 2,
+	ATHENA_BLEND_REPLACE = 3,
+} AthenaBlendMode;
+
+/* Sets/queries the active 2D blend mode. Updates GS_ALPHA_1/2 and PrimAlphaEnable. */
+void athena_graphics_set_blend_mode(AthenaBlendMode mode);
+AthenaBlendMode athena_graphics_get_blend_mode(void);
+
+/*
+ * Offscreen render-to-texture target resident in GS VRAM (page-aligned, locked).
+ *
+ * Dimensions must be powers of two with width in [64, 1024] and height in [32, 1024]
+ * (whole 64x32 GS pages). Supported PSMs: GS_PSM_CT32 (default, 4 B/px, required for
+ * Alpha channel / lightmap multiply), GS_PSM_CT24 (4 B/px in VRAM), GS_PSM_CT16 / CT16S (2 B/px).
+ *
+ * Approximate VRAM consumption:
+ *   - 128x128 CT32:  64 KiB  ( 8 GS pages)
+ *   - 256x256 CT32: 256 KiB  (32 GS pages, ~6.25% of 4 MiB VRAM; recommended for 2D lightmaps)
+ *   - 256x256 CT16: 128 KiB  (16 GS pages)
+ *   - 512x256 CT32: 512 KiB  (64 GS pages)
+ *
+ * Best practices:
+ *   - Create long-lived render targets once (e.g. at startup/level load) rather than per frame.
+ *   - Always restore the main framebuffer with athena_graphics_set_render_target(NULL) before
+ *     sampling the target or flipping; unbinding automatically issues GS_TEXFLUSH.
+ *   - Destroy unused targets with athena_render_target_destroy() to return locked VRAM.
+ */
+typedef struct AthenaRenderTarget AthenaRenderTarget;
+
+AthenaRenderTarget *athena_render_target_create(int width, int height, int psm);
+void athena_render_target_destroy(AthenaRenderTarget *rt);
+GSSURFACE *athena_render_target_surface(AthenaRenderTarget *rt);
+int athena_render_target_width(const AthenaRenderTarget *rt);
+int athena_render_target_height(const AthenaRenderTarget *rt);
+int athena_render_target_psm(const AthenaRenderTarget *rt);
+uint32_t athena_render_target_vram_bytes(const AthenaRenderTarget *rt);
+void athena_render_target_set_filter(AthenaRenderTarget *rt, uint32_t filter);
+uint32_t athena_render_target_get_filter(const AthenaRenderTarget *rt);
+
+/*
+ * Copies the accumulated Red channel (0..255) of a CT32 render target into its
+ * own Alpha channel (0..0x80) in VRAM using hardware GS channel shuffle (FBMASK
+ * preserves RGB). Call after drawing additive light halos into a lightmap target
+ * and before compositing it over the main framebuffer with ATHENA_BLEND_MULTIPLY.
+ * Returns true on success.
+ */
+bool athena_render_target_bake_alpha(AthenaRenderTarget *rt);
+
+/*
+ * Binds `rt` as the active draw target (updating FRAME, SCISSOR and XYOFFSET),
+ * or restores the main framebuffer when `rt` is NULL (also issuing GS_TEXFLUSH).
+ */
+void athena_graphics_set_render_target(AthenaRenderTarget *rt);
+AthenaRenderTarget *athena_graphics_get_render_target(void);
+/* Active target dimensions (offscreen RT if bound, else main framebuffer). */
+void athena_graphics_get_target_size(int *width, int *height);
 
 extern GSCONTEXT *gsGlobal;
 extern GSSURFACE *cur_screen_buffer[3];
@@ -389,6 +469,8 @@ void graphics_service_init();
 void graphics_wait_idle(void);
 
 void clearScreen(Color color);
+/* Clears the currently bound target (offscreen RT or main framebuffer) with exact RGBA. */
+void athena_graphics_clear_target(Color color);
 
 extern void (*flipScreen)();
 

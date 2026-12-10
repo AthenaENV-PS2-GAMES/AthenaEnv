@@ -9,8 +9,7 @@
 
 static void view_framebuffer(int *width, int *height)
 {
-	*width = gsGlobal ? gsGlobal->Width : 640;
-	*height = gsGlobal ? gsGlobal->Height : 448;
+	athena_graphics_get_target_size(width, height);
 }
 
 void athena_view_screen_size(int *width, int *height)
