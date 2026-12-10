@@ -96,7 +96,15 @@ int athena_load_png(GSSURFACE *tex, FILE *file, bool delayed)
     int depth, type, interlace;
     png_get_IHDR(state->png, state->info, &width, &height, &depth, &type,
                  &interlace, NULL, NULL);
-    if (!width || !height || width > 1024 || height > 1024) goto fail;
+    if (!width || !height) goto fail;
+    if (width > 1024 || height > 1024) {
+        tex->Width = width;
+        tex->Height = height;
+        png_destroy_read_struct(&state->png, &state->info, NULL);
+        free(state);
+        fclose(file);
+        return -2;
+    }
     if (type == PNG_COLOR_TYPE_PALETTE) {
         if ((depth != 4 && depth != 8) || (depth == 4 && (width & 1))) goto fail;
     } else {
@@ -210,8 +218,13 @@ int athena_load_bmp(GSSURFACE *tex, FILE *file, bool delayed)
     bool top_down = (raw_height & 0x80000000u) != 0;
     uint32_t height = top_down ? (uint32_t)(0u - raw_height) : raw_height;
     if (bmp.FileHeader.Type != 0x4d42 || h->Size < 40 || h->Planes != 1 ||
-        h->Compression != 0 || !h->Width || h->Width > 1024 ||
-        !height || height > 1024) goto fail;
+        h->Compression != 0 || !h->Width || !height) goto fail;
+    if (h->Width > 1024 || height > 1024) {
+        tex->Width = h->Width;
+        tex->Height = height;
+        fclose(file);
+        return -2;
+    }
     unsigned width = h->Width;
     unsigned bits = h->BitCount;
     if (bits != 4 && bits != 8 && bits != 16 && bits != 24) goto fail;
@@ -352,8 +365,15 @@ int athena_load_jpeg(GSSURFACE *tex, FILE *fp, bool scale_down, bool delayed)
             cinfo->scale_denom *= 2;
     }
     jpeg_calc_output_dimensions(cinfo);
-    if (!cinfo->output_width || !cinfo->output_height ||
-        cinfo->output_width > 1024 || cinfo->output_height > 1024) goto fail;
+    if (!cinfo->output_width || !cinfo->output_height) goto fail;
+    if (cinfo->output_width > 1024 || cinfo->output_height > 1024) {
+        tex->Width = cinfo->output_width;
+        tex->Height = cinfo->output_height;
+        jpeg_destroy_decompress(cinfo);
+        free(state);
+        fclose(fp);
+        return -2;
+    }
     if (!jpeg_start_decompress(cinfo) || cinfo->output_components != 3) goto fail;
     size_t stride = (size_t)cinfo->output_width * 3;
     size_t bytes = stride * cinfo->output_height;
@@ -415,6 +435,8 @@ static int load_image_stream(GSSURFACE* image, FILE* file, bool delayed,
 
 	if (result == 0 && error)
 		*error = ATHENA_IMAGE_LOAD_OK;
+	else if (result == -2 && error)
+		*error = ATHENA_IMAGE_LOAD_TOO_LARGE;
 	return result;
 }
 

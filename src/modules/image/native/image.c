@@ -63,6 +63,10 @@ static void image_set_error(AthenaImage *image, AthenaImageLoadError code)
 		stage = "upload";
 		message = "texture could not be uploaded to VRAM";
 		break;
+	case ATHENA_IMAGE_LOAD_TOO_LARGE:
+		stage = "decode";
+		message = "image dimensions exceed the 1024 px texture limit";
+		break;
 	case ATHENA_IMAGE_LOAD_DECODE:
 	default:
 		break;
@@ -93,17 +97,36 @@ AthenaImage *athena_image_create_empty(bool delayed)
 	return image;
 }
 
-AthenaImage *athena_image_create(const char *path, bool delayed)
+AthenaImage *athena_image_create_ex(const char *path, bool delayed,
+	AthenaImageLoadError *error_out, uint32_t *width_out, uint32_t *height_out)
 {
+	if (error_out)
+		*error_out = ATHENA_IMAGE_LOAD_OK;
+	if (width_out)
+		*width_out = 0;
+	if (height_out)
+		*height_out = 0;
+
 	AthenaImage *image = athena_image_create_empty(delayed);
-	if (!image)
+	if (!image) {
+		if (error_out)
+			*error_out = ATHENA_IMAGE_LOAD_SURFACE;
 		return NULL;
+	}
 
 	if (path) {
 		image->path = strdup(path);
 		AthenaImageLoadError error = ATHENA_IMAGE_LOAD_OK;
 		if (!image->path ||
 			load_image_ex(image->surface, path, delayed, &error) < 0) {
+			if (!image->path)
+				error = ATHENA_IMAGE_LOAD_SURFACE;
+			if (error_out)
+				*error_out = error;
+			if (width_out)
+				*width_out = image->surface->Width;
+			if (height_out)
+				*height_out = image->surface->Height;
 			image_set_error(image, error);
 			athena_image_destroy(image);
 			return NULL;
@@ -120,6 +143,11 @@ AthenaImage *athena_image_create(const char *path, bool delayed)
 	return image;
 }
 
+AthenaImage *athena_image_create(const char *path, bool delayed)
+{
+	return athena_image_create_ex(path, delayed, NULL, NULL, NULL);
+}
+
 const char *athena_image_error_code_name(AthenaImageLoadError code)
 {
 	switch (code) {
@@ -131,6 +159,8 @@ const char *athena_image_error_code_name(AthenaImageLoadError code)
 		return "surface_failed";
 	case ATHENA_IMAGE_LOAD_UPLOAD:
 		return "upload_failed";
+	case ATHENA_IMAGE_LOAD_TOO_LARGE:
+		return "too_large";
 	case ATHENA_IMAGE_LOAD_DECODE:
 	default:
 		return "decode_failed";

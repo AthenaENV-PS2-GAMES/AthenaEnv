@@ -84,6 +84,11 @@ declare class Font {
     readonly size: number;
     /** Distance between two lines at the current `scale`, in pixels. */
     readonly lineHeight: number;
+    /**
+     * Optional fallback TrueType font used when this font is missing a glyph
+     * (chains up to 4 levels deep). Changing it flushes the glyph cache.
+     */
+    fallback: Font | null;
 
     /** Queues `text`; `\n` starts a new line. */
     print(x: number, y: number, text: string): void;

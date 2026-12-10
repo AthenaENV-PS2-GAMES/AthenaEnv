@@ -16,6 +16,7 @@
 #include <kernel.h>
 #include <string.h>
 
+#include <athena/debug.h>
 #include <athena/graphics.h>
 #include <athena/graphics/owl_packet.h>
 
@@ -53,10 +54,13 @@ struct SVramBlock {
 
 };
 
+static uint64_t vram_evictions, vram_failures;
+static uint64_t frame_evictions, evictions_last_frame;
+static bool vram_alloc_warned_frame = false;
+
 #if ATHENA_MEMORY_DIAGNOSTICS
 static unsigned vram_peak;
-static uint64_t vram_evictions, vram_failures, queue_cancellations;
-static uint64_t frame_evictions, evictions_last_frame;
+static uint64_t queue_cancellations;
 static uint64_t linear_retirements, macroblock_retirements;
 #define VRAM_COUNT(field) (++field)
 #define VRAM_PEAK() do { unsigned live=texture_manager_used_memory(); if(live>vram_peak) vram_peak=live; } while(0)
@@ -64,6 +68,10 @@ static uint64_t linear_retirements, macroblock_retirements;
 #define VRAM_COUNT(field) ((void)0)
 #define VRAM_PEAK() ((void)0)
 #endif
+
+extern GSSURFACE draw_buffer;
+extern GSSURFACE display_buffer;
+extern GSSURFACE depth_buffer;
 
 static struct SVramBlock * __head = NULL;
 static int texture_upload_callback_id = -1;
@@ -687,26 +695,88 @@ _blockGetWeight(struct SVramBlock * block)
 	return weight;
 }
 
+static inline struct SVramBlock *
+_blockSplitFreeTop(struct SVramBlock * block, unsigned int size, bool page_aligned)
+{
+	unsigned int end = block->iStart + block->iSize;
+	unsigned int alloc_start;
+	struct SVramBlock * pAlloc;
+	struct SVramBlock * pTail = NULL;
+
+	if (size > block->iSize)
+		return NULL;
+	alloc_start = end - size;
+	if (page_aligned)
+		alloc_start &= ~8191u;
+	if (alloc_start < block->iStart)
+		return NULL;
+
+	if (alloc_start == block->iStart)
+		return _blockSplitFree(block, size);
+
+	pAlloc = _blockCreate(alloc_start, size);
+	if (!pAlloc)
+		return NULL;
+
+	if (alloc_start + size < end) {
+		pTail = _blockCreate(alloc_start + size, end - (alloc_start + size));
+		if (!pTail) {
+			free(pAlloc);
+			return NULL;
+		}
+	}
+
+	block->iSize = alloc_start - block->iStart;
+	_blockInsertAfter(block, pAlloc);
+	if (pTail)
+		_blockInsertAfter(pAlloc, pTail);
+
+	return pAlloc;
+}
+
+static inline bool
+_blockFitsTop(const struct SVramBlock * block, unsigned int size, bool page_aligned)
+{
+	unsigned int end, alloc_start;
+	if (block->iSize < size)
+		return false;
+	end = block->iStart + block->iSize;
+	alloc_start = end - size;
+	if (page_aligned)
+		alloc_start &= ~8191u;
+	return alloc_start >= block->iStart;
+}
+
 //---------------------------------------------------------------------------
 // Simple block allocator
 static inline struct SVramBlock *
-_blockAlloc(unsigned int size, bool page_aligned)
+_blockAllocEx(unsigned int size, bool page_aligned, bool from_top)
 {
 	struct SVramBlock * block = NULL;
+	struct SVramBlock * tail = NULL;
 	unsigned int weight = 0;
 	unsigned int aligned_start;
 	unsigned int required_size;
 
-	for (block = __head; block != NULL; block = block->pNext) {
-		if (block->tex == NULL) {
-			if (page_aligned) {
-				aligned_start = align_to_page(block->iStart);
-				required_size = size + (aligned_start - block->iStart);
-				if (block->iSize >= required_size) {
+	if (from_top) {
+		for (tail = __head; tail != NULL && tail->pNext != NULL; tail = tail->pNext)
+			;
+		for (block = tail; block != NULL; block = block->pPrev) {
+			if (block->tex == NULL && _blockFitsTop(block, size, page_aligned))
+				break;
+		}
+	} else {
+		for (block = __head; block != NULL; block = block->pNext) {
+			if (block->tex == NULL) {
+				if (page_aligned) {
+					aligned_start = align_to_page(block->iStart);
+					required_size = size + (aligned_start - block->iStart);
+					if (block->iSize >= required_size) {
+						break;
+					}
+				} else if (block->iSize >= size) {
 					break;
 				}
-			} else if (block->iSize >= size) {
-				break;
 			}
 		}
 	}
@@ -720,26 +790,46 @@ _blockAlloc(unsigned int size, bool page_aligned)
 	while (block == NULL) {
 		unsigned int next = 0xFFFFFFFF;
 
-		for (block = __head; block != NULL; block = block->pNext) {
-			if ((block->tex != NULL) && !block->bLocked &&
-				(_blockGetWeight(block) > weight)) {
-				if (_blockGetWeight(block) < next)
-					next = _blockGetWeight(block);
-				continue;
+		if (from_top) {
+			for (tail = __head; tail != NULL && tail->pNext != NULL; tail = tail->pNext)
+				;
+			for (block = tail; block != NULL; block = block->pPrev) {
+				if ((block->tex != NULL) && !block->bLocked &&
+					(_blockGetWeight(block) > weight)) {
+					if (_blockGetWeight(block) < next)
+						next = _blockGetWeight(block);
+					continue;
+				}
+				if ((block->tex != NULL) && !block->bLocked) {
+					++vram_evictions;
+					block->tex = NULL;
+					block = _blockMergeFree(block);
+					if (_blockFitsTop(block, size, page_aligned))
+						break;
+				}
 			}
-			if ((block->tex != NULL) && !block->bLocked) {
-				VRAM_COUNT(vram_evictions);
-				block->tex = NULL;
-				block = _blockMergeFree(block);
-				
-				if (page_aligned) {
-					aligned_start = align_to_page(block->iStart);
-					required_size = size + (aligned_start - block->iStart);
-					if (block->iSize >= required_size) {
+		} else {
+			for (block = __head; block != NULL; block = block->pNext) {
+				if ((block->tex != NULL) && !block->bLocked &&
+					(_blockGetWeight(block) > weight)) {
+					if (_blockGetWeight(block) < next)
+						next = _blockGetWeight(block);
+					continue;
+				}
+				if ((block->tex != NULL) && !block->bLocked) {
+					++vram_evictions;
+					block->tex = NULL;
+					block = _blockMergeFree(block);
+					
+					if (page_aligned) {
+						aligned_start = align_to_page(block->iStart);
+						required_size = size + (aligned_start - block->iStart);
+						if (block->iSize >= required_size) {
+							break;
+						}
+					} else if (block->iSize >= size) {
 						break;
 					}
-				} else if (block->iSize >= size) {
-					break;
 				}
 			}
 		}
@@ -749,7 +839,9 @@ _blockAlloc(unsigned int size, bool page_aligned)
 	}
 
 	if (block != NULL) {
-		if (page_aligned) {
+		if (from_top) {
+			block = _blockSplitFreeTop(block, size, page_aligned);
+		} else if (page_aligned) {
 			aligned_start = align_to_page(block->iStart);
 			block = _blockSplitFreeAligned(block, size, aligned_start);
 		} else {
@@ -821,8 +913,8 @@ int texture_manager_bind(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async) {
 	return texture_manager_bind_rows(gsGlobal, tex, async, 0, 0);
 }
 
-int texture_manager_bind_rows(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async,
-	int row0, int row1) {
+static int texture_manager_bind_internal(GSCONTEXT *gsGlobal, GSSURFACE *tex,
+	bool async, int row0, int row1, bool from_top) {
 	struct SVramBlock * block;
 	bool block_created = false;
 	unsigned int ttransfer = 0;
@@ -853,14 +945,25 @@ int texture_manager_bind_rows(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async,
 		csize   = athena_vram_surface_size(cwidth, cheight, tex->ClutPSM);
 	}
 	if (tsize == UINT32_MAX || csize == UINT32_MAX) {
-        VRAM_COUNT(vram_failures);
+        ++vram_failures;
         return GRAPHICS_BIND_ERROR;
     }
 
 	if (block == NULL) {
-		block = _blockAlloc(tsize + csize, tex->PageAligned);
+		block = _blockAllocEx(tsize + csize, tex->PageAligned, from_top);
 		if (block == NULL) {
-            VRAM_COUNT(vram_failures);
+            ++vram_failures;
+            if (!vram_alloc_warned_frame) {
+                vram_alloc_warned_frame = true;
+                unsigned int largest = 0, locked_mem = 0;
+                for (struct SVramBlock *b = __head; b != NULL; b = b->pNext) {
+                    if (!b->tex && b->iSize > largest) largest = b->iSize;
+                    if (b->tex && b->bLocked) locked_mem += b->iSize;
+                }
+                dbgprintf("vram: allocation failed (%ux%u psm=%u need=%uB aligned=%u largest=%uB locked=%uB)\n",
+                    tex->Width, tex->Height, tex->PSM, tsize + csize,
+                    (unsigned)tex->PageAligned, largest, locked_mem);
+            }
             return GRAPHICS_BIND_ERROR;
         }
 		block_created = true;
@@ -998,6 +1101,12 @@ int texture_manager_bind_rows(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async,
 	return (ttransfer|ctransfer);
 }
 
+int texture_manager_bind_rows(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async,
+	int row0, int row1)
+{
+	return texture_manager_bind_internal(gsGlobal, tex, async, row0, row1, false);
+}
+
 //---------------------------------------------------------------------------
 int texture_manager_lock(GSSURFACE *tex)
 {
@@ -1043,7 +1152,8 @@ int texture_manager_is_locked(GSSURFACE *tex)
 
 int texture_manager_lock_and_bind(GSCONTEXT *gsGlobal, GSSURFACE *tex, bool async)
 {
-	int result = texture_manager_bind(gsGlobal, tex, async);
+	bool is_screen = (tex == &draw_buffer || tex == &display_buffer || tex == &depth_buffer);
+	int result = texture_manager_bind_internal(gsGlobal, tex, async, 0, 0, !is_screen);
 	
 	if (result >= 0 || result == GRAPHICS_BIND_RESIDENT) {
 		texture_manager_lock(tex);
@@ -1201,10 +1311,9 @@ void texture_manager_nextFrame(GSCONTEXT * gsGlobal)
 	uploaded_bytes_last = uploaded_bytes;
 	uploaded_bytes = 0;
 	if (interrupts) EIntr();
-#if ATHENA_MEMORY_DIAGNOSTICS
 	evictions_last_frame = vram_evictions - frame_evictions;
 	frame_evictions = vram_evictions;
-#endif
+	vram_alloc_warned_frame = false;
 
 	// Register use count
 	for(block = __head; block != NULL; block = block->pNext) {
@@ -1224,10 +1333,11 @@ void texture_manager_stats_read(AthenaVramStats *out)
     out->uploaded_bytes_last_frame = uploaded_bytes_last;
     out->partial_runs = partial_runs;
     out->partial_bands_reused = partial_bands_reused;
+    out->evictions = vram_evictions;
+    out->allocation_failures = vram_failures;
+    out->evictions_last_frame = evictions_last_frame;
 #if ATHENA_MEMORY_DIAGNOSTICS
     out->diagnostics_enabled=1; out->peak_used=vram_peak;
-    out->evictions=vram_evictions; out->allocation_failures=vram_failures;
-    out->evictions_last_frame = evictions_last_frame;
     out->queue_cancellations=queue_cancellations;
     out->linear_retirements=linear_retirements;
     out->macroblock_retirements=macroblock_retirements;

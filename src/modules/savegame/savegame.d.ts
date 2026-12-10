@@ -11,8 +11,6 @@
  * (NO_CARD, UNFORMATTED, FULL, ...) plus CORRUPT, NEWER_VERSION,
  * OLD_VERSION (no migrate), NOT_DEFINED, NOT_AVAILABLE, INVALID_ARGUMENT.
  *
- * Not in the default build: `node tools/modules.js configure --modules=savegame,...`
- *
  * Example:
  * ```js
  * SaveGame.define({ directory: "MYGAME", title: "My Game", icon: "assets/icon.ico", version: 2,
@@ -54,6 +52,11 @@ declare namespace SaveGame {
     /** Saved slots (blocks for one card listing). */
     function list(): { slot: Slot; size: number; modified: number }[];
     function status(): { port: 0 | 1; connected: boolean; formatted: boolean; freeBytes: number };
+    /**
+     * Formats the configured Memory Card asynchronously on a worker thread.
+     * Erases all saves on the card; callers should require explicit user confirmation.
+     */
+    function format(): Promise<void>;
     /** The bytes save() writes / the data from them (for tools and tests). */
     function encode(data: unknown, options?: { compress?: boolean }): ArrayBuffer;
     function decode(bytes: ArrayBuffer): any;

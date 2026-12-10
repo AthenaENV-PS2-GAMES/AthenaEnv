@@ -114,6 +114,11 @@ declare namespace Screen {
          * for `CT32` lightmaps before compositing with `Screen.BLEND_MULTIPLY`.
          */
         bakeAlpha(): boolean;
+        /**
+         * Converts RGB of a `CT32` or `CT24` render target to Rec.601 luminance
+         * grayscale in-place in VRAM. `amount` in `[0, 1]` defaults to `1.0`.
+         */
+        desaturate(amount?: number): boolean;
         /** Draws this render target as a texture on the current target. */
         draw(x: number, y: number, width?: number, height?: number, color?: number): void;
         /** Releases locked VRAM immediately. */
@@ -134,6 +139,12 @@ declare namespace Screen {
     function setClip(x?: number, y?: number, width?: number, height?: number): void;
     /** Returns the active GS scissor clip rectangle. */
     function getClip(): ClipRect;
+    /**
+     * Desaturates the currently active draw target (bound `RenderTarget`, or main
+     * framebuffer) in-place in VRAM using GS hardware channel shuffle.
+     * `amount` in `[0, 1]` defaults to `1.0`. Requires `CT32` or `CT24`.
+     */
+    function desaturate(amount?: number): boolean;
 
     const VRAM_SIZE: number;
     const VRAM_USED_TOTAL: number;

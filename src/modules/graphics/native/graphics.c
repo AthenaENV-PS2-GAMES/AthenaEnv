@@ -78,6 +78,12 @@ struct AthenaRenderTarget {
 
 static GSSURFACE bake_alpha_clut;
 static uint32_t bake_alpha_clut_session = 0;
+static GSSURFACE desat_clut_r;
+static GSSURFACE desat_clut_g;
+static GSSURFACE desat_clut_b;
+static GSSURFACE desat_src;
+static GSSURFACE desat_scratch;
+static uint32_t desat_resources_session = 0;
 
 #ifndef ATHENA_OWL_PACKET_QWORDS
 #define ATHENA_OWL_PACKET_QWORDS 2048
@@ -422,12 +428,13 @@ int graphics_surface_bind_sync(GSSURFACE *surface)
 
 int graphics_surface_lock_and_bind(GSSURFACE *surface, bool async)
 {
-	int result = graphics_surface_bind(surface, async);
+	if (!surface || surface->Width == 0 || surface->Height == 0)
+		return GRAPHICS_BIND_ERROR;
 
-	if (result >= 0 || result == GRAPHICS_BIND_RESIDENT)
-		graphics_surface_lock(surface);
-
-	return result;
+	graphics_service_init();
+	if (!graphics_service_initialized || !gsGlobal)
+		return GRAPHICS_BIND_ERROR;
+	return texture_manager_lock_and_bind(gsGlobal, surface, async);
 }
 
 int graphics_surface_lock(GSSURFACE *surface)
@@ -532,7 +539,9 @@ void gs_copy_block(GSSURFACE *src, int src_x, int src_y, GSSURFACE *dst, int dst
     owl_add_tag(packet, GS_TRXDIR, 2); 
 }
 
-void gs_channel_shuffle_slow(GSSURFACE *dst, uint32_t in, uint32_t out, uint32_t blockX, uint32_t blockY, GSSURFACE *source, uint32_t width, uint32_t height, GSSURFACE *pal) {
+static void gs_channel_shuffle_blend(GSSURFACE *dst, uint32_t in, uint32_t out,
+	uint32_t blockX, uint32_t blockY, GSSURFACE *source, uint32_t width,
+	uint32_t height, GSSURFACE *pal, bool additive) {
     int tw, th;
 
 	// For the BLUE and ALPHA channels, we need to offset our 'U's by 8 texels
@@ -543,17 +552,17 @@ void gs_channel_shuffle_slow(GSSURFACE *dst, uint32_t in, uint32_t out, uint32_t
 	const uint32_t clamp_horz = horz_block_offset ? 8 : 0;
 	const uint32_t clamp_vert = vert_block_offset ? 2 : 0;
 
-    /* 1 CNT + 1 VIF header + (6 setup + 1 tag + 96*4 sprites + 4 restore) = 397 QWs */
-    owl_packet *packet = owl_query_packet(CHANNEL_VIF1, 397);
+    /* 1 CNT + 1 VIF header + (8 setup + 1 tag + 96*4 sprites + 6 restore) = 401 QWs */
+    owl_packet *packet = owl_query_packet(CHANNEL_VIF1, 401);
 
-	owl_add_cnt_tag(packet, 396, 0);
+	owl_add_cnt_tag(packet, 400, 0);
 
 	owl_add_uint(packet, VIF_CODE(0, 0, VIF_NOP, 0));
 	owl_add_uint(packet, VIF_CODE(0, 0, VIF_NOP, 0));
 	owl_add_uint(packet, VIF_CODE(0, 0, VIF_NOP, 0));
-	owl_add_uint(packet, VIF_CODE(395, 0, VIF_DIRECT, 0)); 
+	owl_add_uint(packet, VIF_CODE(399, 0, VIF_DIRECT, 0)); 
 
-    owl_add_tag(packet, GIF_AD, GIF_SET_TAG(5, 1, 0, 0, 0, 1));
+    owl_add_tag(packet, GIF_AD, GIF_SET_TAG(7, 1, 0, 0, 0, 1));
 
     owl_add_tag(packet, GS_XYOFFSET_1, GS_SETREG_XYOFFSET_1(0, 0));
 
@@ -561,14 +570,20 @@ void gs_channel_shuffle_slow(GSSURFACE *dst, uint32_t in, uint32_t out, uint32_t
 
     owl_add_tag(packet, GS_TEX0_1, GS_SETREG_TEX0(source->Vram/256, source->TBW, GS_PSM_T8, tw, th, 1, COLOR_DECAL, pal->Vram/256, GS_PSM_CT32, 0, 0, 1));
 
+    owl_add_tag(packet, GS_TEX1_1, GS_SETREG_TEX1(0, 0, 0, 0, 0, 0, 0));
+
     owl_add_tag(packet, GS_CLAMP_1, GS_SETREG_CLAMP(3, 3, 0xF7, clamp_horz, 0xFD, clamp_vert));
 
     owl_add_tag(packet, GS_TEXFLUSH, 1);
 
-    owl_add_tag(packet, GS_FRAME_1, GS_SETREG_FRAME(dst->Vram/8192, dst->TBW, GS_PSM_CT32, ~out));
+    owl_add_tag(packet, GS_FRAME_1, GS_SETREG_FRAME(dst->Vram/8192, dst->TBW, dst->PSM, ~out));
+
+    owl_add_tag(packet, GS_ALPHA_1, additive
+        ? ALPHA_EQUATION(SRC_RGB, ZERO_RGB, ALPHA_FIX, DST_RGB, 0x80)
+        : gs_reg_cache[GS_CACHE_ALPHA]);
 
     owl_add_tag(packet, (GS_UV) | (GS_XYZ2 << 4) | (GS_UV << 8) | (GS_XYZ2 << 12), 
-             GIF_SET_TAG(96, 1, 1, GS_SETREG_PRIM(GS_PRIM_SPRITE, 0, 1, 0, 0, 0, 1, 0, 0), 0, 4)
+             GIF_SET_TAG(96, 1, 1, GS_SETREG_PRIM(GS_PRIM_SPRITE, 0, 1, 0, additive ? 1 : 0, 0, 1, 0, 0), 0, 4)
     );
 
     int y;
@@ -606,13 +621,63 @@ void gs_channel_shuffle_slow(GSSURFACE *dst, uint32_t in, uint32_t out, uint32_t
 		}
 	}
 
-    owl_add_tag(packet, GIF_AD, GIF_SET_TAG(3, 1, 0, 0, 0, 1));
+    owl_add_tag(packet, GIF_AD, GIF_SET_TAG(5, 1, 0, 0, 0, 1));
 
     owl_add_tag(packet, GS_CLAMP_1, gs_reg_cache[GS_CACHE_CLAMP]);
 
     owl_add_tag(packet, GS_FRAME_1, gs_reg_cache[GS_CACHE_FRAME]);
 
     owl_add_tag(packet, GS_XYOFFSET_1, gs_reg_cache[GS_CACHE_XYOFFSET]);
+
+    owl_add_tag(packet, GS_TEX1_1, gs_reg_cache[GS_CACHE_TEX1]);
+
+    owl_add_tag(packet, GS_ALPHA_1, gs_reg_cache[GS_CACHE_ALPHA]);
+}
+
+void gs_channel_shuffle_slow(GSSURFACE *dst, uint32_t in, uint32_t out, uint32_t blockX, uint32_t blockY, GSSURFACE *source, uint32_t width, uint32_t height, GSSURFACE *pal) {
+	gs_channel_shuffle_blend(dst, in, out, blockX, blockY, source, width, height, pal, false);
+}
+
+static void gs_desat_blit_page(GSSURFACE *dst, uint32_t blockX, uint32_t blockY,
+	GSSURFACE *src, uint32_t fix) {
+	bool blend = (fix < 0x80u);
+
+	/* 1 CNT + 1 VIF header + (8 setup + 5 sprite + 6 restore) = 21 QWs */
+	owl_packet *packet = owl_query_packet(CHANNEL_VIF1, 21);
+
+	owl_add_cnt_tag(packet, 20, 0);
+
+	owl_add_uint(packet, VIF_CODE(0, 0, VIF_NOP, 0));
+	owl_add_uint(packet, VIF_CODE(0, 0, VIF_NOP, 0));
+	owl_add_uint(packet, VIF_CODE(0, 0, VIF_NOP, 0));
+	owl_add_uint(packet, VIF_CODE(19, 0, VIF_DIRECT, 0));
+
+	owl_add_tag(packet, GIF_AD, GIF_SET_TAG(7, 1, 0, 0, 0, 1));
+	owl_add_tag(packet, GS_XYOFFSET_1, GS_SETREG_XYOFFSET_1(0, 0));
+	owl_add_tag(packet, GS_TEX0_1,
+		GS_SETREG_TEX0(src->Vram / 256, src->TBW, GS_PSM_CT32, 6, 5, 0, COLOR_DECAL, 0, 0, 0, 0, 0));
+	owl_add_tag(packet, GS_TEX1_1, GS_SETREG_TEX1(0, 0, 0, 0, 0, 0, 0));
+	owl_add_tag(packet, GS_CLAMP_1, GS_SETREG_CLAMP(1, 1, 0, 0, 0, 0));
+	owl_add_tag(packet, GS_TEXFLUSH, 1);
+	owl_add_tag(packet, GS_FRAME_1,
+		GS_SETREG_FRAME(dst->Vram / 8192, dst->TBW, dst->PSM, 0xFF000000u));
+	owl_add_tag(packet, GS_ALPHA_1, blend
+		? ALPHA_EQUATION(SRC_RGB, DST_RGB, ALPHA_FIX, DST_RGB, fix)
+		: gs_reg_cache[GS_CACHE_ALPHA]);
+
+	owl_add_tag(packet, (GS_UV) | (GS_XYZ2 << 4) | (GS_UV << 8) | (GS_XYZ2 << 12),
+		GIF_SET_TAG(1, 1, 1, GS_SETREG_PRIM(GS_PRIM_SPRITE, 0, 1, 0, blend ? 1 : 0, 0, 1, 0, 0), 0, 4));
+	owl_add_tag(packet, 0, GS_SETREG_STQ(0, 0));
+	owl_add_tag(packet, 1, (uint64_t)(blockX << 4) | ((uint64_t)(blockY << 4) << 32));
+	owl_add_tag(packet, 0, GS_SETREG_STQ(64 << 4, 32 << 4));
+	owl_add_tag(packet, 1, (uint64_t)((blockX + 64u) << 4) | ((uint64_t)((blockY + 32u) << 4) << 32));
+
+	owl_add_tag(packet, GIF_AD, GIF_SET_TAG(5, 1, 0, 0, 0, 1));
+	owl_add_tag(packet, GS_CLAMP_1, gs_reg_cache[GS_CACHE_CLAMP]);
+	owl_add_tag(packet, GS_FRAME_1, gs_reg_cache[GS_CACHE_FRAME]);
+	owl_add_tag(packet, GS_XYOFFSET_1, gs_reg_cache[GS_CACHE_XYOFFSET]);
+	owl_add_tag(packet, GS_TEX1_1, gs_reg_cache[GS_CACHE_TEX1]);
+	owl_add_tag(packet, GS_ALPHA_1, gs_reg_cache[GS_CACHE_ALPHA]);
 }
 
 void set_screen_buffer(eScreenBuffers id, GSSURFACE *buf, uint32_t mask) {
@@ -982,14 +1047,15 @@ static bool ensure_bake_alpha_clut(void)
 	bake_alpha_clut.Delayed = false;
 	bake_alpha_clut.Mem = mem;
 
-	int res = graphics_surface_bind_sync(&bake_alpha_clut);
-	if (res == GRAPHICS_BIND_ERROR || !graphics_surface_lock(&bake_alpha_clut)) {
+	int res = graphics_surface_lock_and_bind(&bake_alpha_clut, false);
+	if (res == GRAPHICS_BIND_ERROR) {
 		graphics_surface_release(&bake_alpha_clut);
 		free(mem);
 		bake_alpha_clut.Mem = NULL;
 		bake_alpha_clut.Vram = 0;
 		return false;
 	}
+	graphics_wait_idle();
 
 	free(mem);
 	bake_alpha_clut.Mem = NULL;
@@ -1040,6 +1106,225 @@ bool athena_render_target_bake_alpha(AthenaRenderTarget *rt)
 	set_register(GS_CACHE_TEST, saved_test);
 	flush_gs_texcache();
 	return true;
+}
+
+static bool build_desat_clut(GSSURFACE *clut, uint32_t weight_256)
+{
+	uint32_t *mem = memalign(128, 256 * sizeof(uint32_t));
+	if (!mem)
+		return false;
+
+	for (unsigned i = 0; i < 256; i++) {
+		unsigned slot = (i & ~0x18u) | ((i & 8u) << 1) | ((i & 16u) >> 1);
+		uint32_t v = (uint32_t)((i * weight_256 + 128u) >> 8);
+		if (v > 255u)
+			v = 255u;
+		mem[slot] = (0x80u << 24) | (v << 16) | (v << 8) | v;
+	}
+
+	graphics_surface_init(clut);
+	clut->Width = 16;
+	clut->Height = 16;
+	clut->PSM = GS_PSM_CT32;
+	clut->Delayed = false;
+	clut->Mem = mem;
+
+	int res = graphics_surface_lock_and_bind(clut, false);
+	if (res == GRAPHICS_BIND_ERROR) {
+		graphics_surface_release(clut);
+		free(mem);
+		clut->Mem = NULL;
+		clut->Vram = 0;
+		return false;
+	}
+	graphics_wait_idle();
+
+	free(mem);
+	clut->Mem = NULL;
+	return true;
+}
+
+static void release_desat_resources(void)
+{
+	if (desat_clut_r.Vram != 0) {
+		graphics_surface_unlock(&desat_clut_r);
+		graphics_surface_release(&desat_clut_r);
+		desat_clut_r.Vram = 0;
+	}
+	if (desat_clut_g.Vram != 0) {
+		graphics_surface_unlock(&desat_clut_g);
+		graphics_surface_release(&desat_clut_g);
+		desat_clut_g.Vram = 0;
+	}
+	if (desat_clut_b.Vram != 0) {
+		graphics_surface_unlock(&desat_clut_b);
+		graphics_surface_release(&desat_clut_b);
+		desat_clut_b.Vram = 0;
+	}
+	if (desat_src.Vram != 0) {
+		graphics_surface_unlock(&desat_src);
+		graphics_surface_release(&desat_src);
+		desat_src.Vram = 0;
+	}
+	if (desat_scratch.Vram != 0) {
+		graphics_surface_unlock(&desat_scratch);
+		graphics_surface_release(&desat_scratch);
+		desat_scratch.Vram = 0;
+	}
+	desat_resources_session = 0;
+}
+
+static bool ensure_desat_resources(void)
+{
+	if (desat_resources_session == graphics_vram_session &&
+		desat_clut_r.Vram != 0 && desat_clut_g.Vram != 0 &&
+		desat_clut_b.Vram != 0 && desat_src.Vram != 0 &&
+		desat_scratch.Vram != 0)
+		return true;
+
+	/* Rec.601 luminance weights: 77/256 (~0.301), 150/256 (~0.586), 29/256 (~0.113), sum = 256 */
+	if (!build_desat_clut(&desat_clut_r, 77u) ||
+		!build_desat_clut(&desat_clut_g, 150u) ||
+		!build_desat_clut(&desat_clut_b, 29u)) {
+		release_desat_resources();
+		return false;
+	}
+
+	graphics_surface_init(&desat_src);
+	desat_src.Width = 64;
+	desat_src.Height = 32;
+	desat_src.TBW = 1;
+	desat_src.PSM = GS_PSM_CT32;
+	desat_src.PageAligned = true;
+	desat_src.Filter = GS_FILTER_NEAREST;
+	desat_src.Delayed = false;
+	desat_src.Mem = NULL;
+	desat_src.Clut = NULL;
+
+	if (graphics_surface_lock_and_bind(&desat_src, false) == GRAPHICS_BIND_ERROR ||
+		desat_src.Vram == 0) {
+		release_desat_resources();
+		return false;
+	}
+
+	graphics_surface_init(&desat_scratch);
+	desat_scratch.Width = 64;
+	desat_scratch.Height = 32;
+	desat_scratch.TBW = 1;
+	desat_scratch.PSM = GS_PSM_CT32;
+	desat_scratch.PageAligned = true;
+	desat_scratch.Filter = GS_FILTER_NEAREST;
+	desat_scratch.Delayed = false;
+	desat_scratch.Mem = NULL;
+	desat_scratch.Clut = NULL;
+
+	if (graphics_surface_lock_and_bind(&desat_scratch, false) == GRAPHICS_BIND_ERROR ||
+		desat_scratch.Vram == 0) {
+		release_desat_resources();
+		return false;
+	}
+
+	desat_resources_session = graphics_vram_session;
+	return true;
+}
+
+static bool desaturate_surface(GSSURFACE *surface, float amount)
+{
+	uint64_t saved_scissor, saved_test;
+	uint32_t fix;
+	int pages_x, pages_y;
+	const uint32_t rgb_mask = CHANNEL_SHUFFLE_RED | CHANNEL_SHUFFLE_GREEN | CHANNEL_SHUFFLE_BLUE;
+
+	if (!surface || !gsGlobal)
+		return false;
+	if (surface->PSM != GS_PSM_CT32 && surface->PSM != GS_PSM_CT24)
+		return false;
+	if (isnan(amount))
+		return false;
+	if (amount <= 0.0f)
+		return true;
+	if (amount > 1.0f)
+		amount = 1.0f;
+
+	fix = (uint32_t)(amount * 128.0f + 0.5f);
+	if (fix == 0)
+		return true;
+	if (fix > 0x80u)
+		fix = 0x80u;
+
+	if (!ensure_desat_resources())
+		return false;
+
+	saved_scissor = get_register(GS_CACHE_SCISSOR);
+	saved_test = get_register(GS_CACHE_TEST);
+
+	set_register(GS_CACHE_SCISSOR,
+		GS_SETREG_SCISSOR_1(0, surface->Width - 1, 0, surface->Height - 1));
+	set_register(GS_CACHE_TEST, GS_SETREG_TEST(0, 0, 0, 0, 0, 0, 1, DEPTH_ALWAYS));
+
+	pages_x = (int)((surface->Width + 63u) / 64u);
+	pages_y = (int)((surface->Height + 31u) / 32u);
+
+	desat_src.PSM = surface->PSM;
+
+	for (int py = 0; py < pages_y; py++) {
+		for (int px = 0; px < pages_x; px++) {
+			GSSURFACE page_src;
+			gs_copy_block(surface, px * 64, py * 32, &desat_src, 0, 0);
+
+			memset(&page_src, 0, sizeof(page_src));
+			page_src.Width = 128;
+			page_src.Height = 64;
+			page_src.TBW = 2;
+			page_src.PSM = GS_PSM_T8;
+			page_src.Vram = desat_src.Vram;
+
+			gs_channel_shuffle_blend(&desat_scratch,
+				CHANNEL_SHUFFLE_RED, rgb_mask, 0, 0,
+				&page_src, 128, 64, &desat_clut_r, false);
+			gs_channel_shuffle_blend(&desat_scratch,
+				CHANNEL_SHUFFLE_GREEN, rgb_mask, 0, 0,
+				&page_src, 128, 64, &desat_clut_g, true);
+			gs_channel_shuffle_blend(&desat_scratch,
+				CHANNEL_SHUFFLE_BLUE, rgb_mask, 0, 0,
+				&page_src, 128, 64, &desat_clut_b, true);
+
+			gs_desat_blit_page(surface,
+				(uint32_t)(px * 64), (uint32_t)(py * 32),
+				&desat_scratch, fix);
+		}
+	}
+
+	set_register(GS_CACHE_SCISSOR, saved_scissor);
+	set_register(GS_CACHE_TEST, saved_test);
+	flush_gs_texcache();
+	return true;
+}
+
+bool athena_render_target_desaturate(AthenaRenderTarget *rt, float amount)
+{
+	if (!rt || rt->session_id != graphics_vram_session || rt->surface.Vram == 0)
+		return false;
+	return desaturate_surface(&rt->surface, amount);
+}
+
+bool athena_graphics_desaturate_screen(float amount)
+{
+	GSSURFACE fb;
+
+	if (!gsGlobal)
+		return false;
+	if (active_render_target)
+		return athena_render_target_desaturate(active_render_target, amount);
+
+	memset(&fb, 0, sizeof(fb));
+	fb.Width = (uint32_t)gsGlobal->Width;
+	fb.Height = (uint32_t)gsGlobal->Height;
+	fb.TBW = (uint32_t)(gsGlobal->Width / 64);
+	fb.PSM = (uint8_t)gsGlobal->PSM;
+	fb.Vram = gsGlobal->ScreenBuffer[gsGlobal->DoubleBuffering ? (gsGlobal->ActiveBuffer & 1) : 0];
+
+	return desaturate_surface(&fb, amount);
 }
 
 void athena_graphics_set_render_target(AthenaRenderTarget *rt)
@@ -1996,6 +2281,12 @@ int setVideoMode(s16 mode, int width, int height, int psm, s16 interlace, s16 fi
 	gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
 	bake_alpha_clut_session = 0;
 	bake_alpha_clut.Vram = 0;
+	desat_resources_session = 0;
+	desat_clut_r.Vram = 0;
+	desat_clut_g.Vram = 0;
+	desat_clut_b.Vram = 0;
+	desat_src.Vram = 0;
+	desat_scratch.Vram = 0;
 
 	if (setup_buffer_textures() < 0)
 		return -1;
@@ -2065,6 +2356,12 @@ void init_graphics() {
 	active_blend_mode = ATHENA_BLEND_ALPHA;
 	bake_alpha_clut_session = 0;
 	bake_alpha_clut.Vram = 0;
+	desat_resources_session = 0;
+	desat_clut_r.Vram = 0;
+	desat_clut_g.Vram = 0;
+	desat_clut_b.Vram = 0;
+	desat_src.Vram = 0;
+	desat_scratch.Vram = 0;
 
 	if (setup_buffer_textures() < 0) {
 		goto fail;

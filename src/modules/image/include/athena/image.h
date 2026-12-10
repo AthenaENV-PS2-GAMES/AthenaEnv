@@ -81,6 +81,8 @@ void athena_image_set_failed(AthenaImage *image, const char *path,
 const char *athena_image_error_code_name(AthenaImageLoadError code);
 
 AthenaImage *athena_image_create(const char *path, bool delayed);
+AthenaImage *athena_image_create_ex(const char *path, bool delayed,
+	AthenaImageLoadError *error_out, uint32_t *width_out, uint32_t *height_out);
 AthenaImage *athena_image_create_empty(bool delayed);
 int athena_image_load_path(AthenaImage *image, const char *path);
 AthenaImage *athena_image_wrap(GSSURFACE *surface, bool delayed);

@@ -539,6 +539,28 @@ static JSValue js_rt_bake_alpha(JSContext *ctx, JSValueConst this_val, int argc,
     return JS_NewBool(ctx, athena_render_target_bake_alpha(target));
 }
 
+static JSValue js_rt_desaturate(JSContext *ctx, JSValueConst this_val, int argc,
+    JSValueConst *argv) {
+    AthenaRenderTarget *target = render_target_this(ctx, this_val);
+    double amount = 1.0;
+    if (!target || !screen_argc(ctx, argc, 0, 1, "RenderTarget.desaturate"))
+        return JS_EXCEPTION;
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && JS_ToFloat64(ctx, &amount, argv[0]))
+        return JS_EXCEPTION;
+    return JS_NewBool(ctx, athena_render_target_desaturate(target, (float)amount));
+}
+
+static JSValue screen_desaturate(JSContext *ctx, JSValueConst this_val, int argc,
+    JSValueConst *argv) {
+    double amount = 1.0;
+    (void)this_val;
+    if (!screen_argc(ctx, argc, 0, 1, "Screen.desaturate"))
+        return JS_EXCEPTION;
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && JS_ToFloat64(ctx, &amount, argv[0]))
+        return JS_EXCEPTION;
+    return JS_NewBool(ctx, athena_graphics_desaturate_screen((float)amount));
+}
+
 static JSValue js_rt_draw(JSContext *ctx, JSValueConst this_val, int argc,
     JSValueConst *argv) {
     AthenaRenderTarget *target = render_target_this(ctx, this_val);
@@ -617,6 +639,7 @@ static JSValue js_rt_set(JSContext *ctx, JSValueConst this_val, JSValueConst val
 static const JSCFunctionListEntry rt_proto[] = {
     JS_CFUNC_DEF("clear", 1, js_rt_clear),
     JS_CFUNC_DEF("bakeAlpha", 0, js_rt_bake_alpha),
+    JS_CFUNC_DEF("desaturate", 1, js_rt_desaturate),
     JS_CFUNC_DEF("draw", 5, js_rt_draw),
     JS_CFUNC_DEF("free", 0, js_rt_free),
     JS_CGETSET_MAGIC_DEF("width", js_rt_get, NULL, RT_PROP_WIDTH),
@@ -650,6 +673,7 @@ static const JSCFunctionListEntry screen_funcs[] = {
     JS_CFUNC_DEF("setRenderTarget", 1, screen_set_render_target),
     JS_CFUNC_DEF("setClip", 4, screen_set_clip),
     JS_CFUNC_DEF("getClip", 0, screen_get_clip),
+    JS_CFUNC_DEF("desaturate", 1, screen_desaturate),
     JS_PROP_INT32_DEF("BLEND_ALPHA", ATHENA_BLEND_ALPHA, JS_PROP_CONFIGURABLE),
     JS_PROP_INT32_DEF("BLEND_ADDITIVE", ATHENA_BLEND_ADDITIVE, JS_PROP_CONFIGURABLE),
     JS_PROP_INT32_DEF("BLEND_MULTIPLY", ATHENA_BLEND_MULTIPLY, JS_PROP_CONFIGURABLE),

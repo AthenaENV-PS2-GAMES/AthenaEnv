@@ -5,7 +5,7 @@
   "category": "Graphics",
   "version": "1.0.0",
   "required": false,
-  "default": false,
+  "default": true,
   "sources": [
     "native/spritebatch.c",
     "native/sb_atlas.c",

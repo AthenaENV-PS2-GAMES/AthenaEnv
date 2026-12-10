@@ -5,7 +5,7 @@
   "category": "System",
   "version": "1.0.0",
   "required": false,
-  "default": false,
+  "default": true,
   "sources": [
     "native/savegame_codec.c"
   ],

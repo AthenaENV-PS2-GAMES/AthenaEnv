@@ -226,25 +226,53 @@ static JSValue image_constructor(JSContext *ctx, JSValueConst new_target,
 		return JS_EXCEPTION;
 	}
 
-	image = path ? athena_image_create(path, delayed) :
+	AthenaImageLoadError load_error = ATHENA_IMAGE_LOAD_OK;
+	uint32_t fail_w = 0, fail_h = 0;
+
+	image = path ? athena_image_create_ex(path, delayed, &load_error, &fail_w, &fail_h) :
 		athena_image_create_empty(delayed);
-	if (!image) {
+	if (!image && load_error != ATHENA_IMAGE_LOAD_TOO_LARGE &&
+		load_error != ATHENA_IMAGE_LOAD_OPEN &&
+		load_error != ATHENA_IMAGE_LOAD_FORMAT) {
 		/*
 		 * Pixels live outside the JavaScript heap, so the collector does not
 		 * see them: garbage images in reference cycles may be what is
 		 * holding the memory. Collect and try once more.
 		 */
 		JS_RunGC(JS_GetRuntime(ctx));
-		image = path ? athena_image_create(path, delayed) :
+		image = path ? athena_image_create_ex(path, delayed, &load_error, &fail_w, &fail_h) :
 			athena_image_create_empty(delayed);
 	}
 	if (!image) {
-		JSValue error = path ?
-			JS_ThrowInternalError(ctx, "failed to create Image from '%s'", path) :
-			JS_ThrowInternalError(ctx, "failed to create Image");
-		if (path)
+		const char *code_name = athena_image_error_code_name(
+			load_error == ATHENA_IMAGE_LOAD_OK ? ATHENA_IMAGE_LOAD_SURFACE : load_error);
+		if (path && load_error == ATHENA_IMAGE_LOAD_TOO_LARGE) {
+			JS_ThrowInternalError(ctx,
+				"failed to create Image from '%s': %ux%u exceeds the 1024 px texture limit",
+				path, (unsigned)fail_w, (unsigned)fail_h);
+		} else if (path && load_error == ATHENA_IMAGE_LOAD_OPEN) {
+			JS_ThrowInternalError(ctx,
+				"failed to create Image from '%s': file could not be opened", path);
+		} else if (path && load_error == ATHENA_IMAGE_LOAD_FORMAT) {
+			JS_ThrowInternalError(ctx,
+				"failed to create Image from '%s': unsupported image format", path);
+		} else if (path) {
+			JS_ThrowInternalError(ctx,
+				"failed to create Image from '%s' (%s)", path, code_name);
+		} else {
+			JS_ThrowInternalError(ctx, "failed to create Image (%s)", code_name);
+		}
+		JSValue err = JS_GetException(ctx);
+		JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, code_name));
+		if (path) {
+			JS_SetPropertyStr(ctx, err, "path", JS_NewString(ctx, path));
 			JS_FreeCString(ctx, path);
-		return error;
+		}
+		if (load_error == ATHENA_IMAGE_LOAD_TOO_LARGE) {
+			JS_SetPropertyStr(ctx, err, "width", JS_NewUint32(ctx, fail_w));
+			JS_SetPropertyStr(ctx, err, "height", JS_NewUint32(ctx, fail_h));
+		}
+		return JS_Throw(ctx, err);
 	}
 	if (path)
 		JS_FreeCString(ctx, path);
@@ -360,13 +388,14 @@ enum {
 	ATOM_WIDTH, ATOM_HEIGHT, ATOM_STARTX, ATOM_STARTY, ATOM_ENDX, ATOM_ENDY,
 	ATOM_ANGLE, ATOM_COLOR, ATOM_X, ATOM_Y, ATOM_FIRST, ATOM_COUNT,
 	ATOM_FLIPX, ATOM_FLIPY, ATOM_CORNER, ATOM_LEFT, ATOM_TOP, ATOM_RIGHT,
-	ATOM_BOTTOM, ATOM_SCALE, ATOM_CENTER, ATOM_ORIGINX, ATOM_ORIGINY, ATOM_TOTAL
+	ATOM_BOTTOM, ATOM_SCALE, ATOM_CENTER, ATOM_ORIGINX, ATOM_ORIGINY,
+	ATOM_BLENDMODE, ATOM_TOTAL
 };
 static const char *const image_atom_names[ATOM_TOTAL] = {
 	"width", "height", "startx", "starty", "endx", "endy",
 	"angle", "color", "x", "y", "first", "count",
 	"flipX", "flipY", "corner", "left", "top", "right", "bottom", "scale",
-	"center", "originX", "originY",
+	"center", "originX", "originY", "blendMode",
 };
 static JSAtom image_atoms[ATOM_TOTAL];
 /* Atoms belong to one runtime: other runtimes (os.Worker) look names up. */
@@ -441,6 +470,22 @@ static int image_option_uint(JSContext *ctx, JSValueConst options, int atom,
 	return ok;
 }
 
+static int image_option_int_set(JSContext *ctx, JSValueConst options, int atom,
+	int32_t *target, int *present)
+{
+	JSValue value = image_get_option(ctx, options, atom);
+	int ok = 1;
+
+	if (JS_IsException(value))
+		return 0;
+	if (!JS_IsUndefined(value)) {
+		ok = !JS_ToInt32(ctx, target, value);
+		*present = ok;
+	}
+	JS_FreeValue(ctx, value);
+	return ok;
+}
+
 static JSValue image_draw(JSContext *ctx, JSValueConst this_val, int argc,
 	JSValueConst *argv)
 {
@@ -450,6 +495,8 @@ static JSValue image_draw(JSContext *ctx, JSValueConst this_val, int argc,
 	int flip_x = 0, flip_y = 0;
 	float origin_x = 0.0f, origin_y = 0.0f;
 	int has_origin_x = 0, has_origin_y = 0;
+	int32_t blend_mode = ATHENA_BLEND_ALPHA;
+	int has_blend = 0;
 
 	if (!image_argc(ctx, argc, 2, 3, "Image.draw"))
 		return JS_EXCEPTION;
@@ -484,9 +531,12 @@ static JSValue image_draw(JSContext *ctx, JSValueConst this_val, int argc,
 			!image_option_bool(ctx, options, ATOM_FLIPX, &flip_x) ||
 			!image_option_bool(ctx, options, ATOM_FLIPY, &flip_y) ||
 			!image_option_float_set(ctx, options, ATOM_ORIGINX, &origin_x, &has_origin_x) ||
-			!image_option_float_set(ctx, options, ATOM_ORIGINY, &origin_y, &has_origin_y))
+			!image_option_float_set(ctx, options, ATOM_ORIGINY, &origin_y, &has_origin_y) ||
+			!image_option_int_set(ctx, options, ATOM_BLENDMODE, &blend_mode, &has_blend))
 			return JS_EXCEPTION;
 	}
+	if (has_blend && (blend_mode < ATHENA_BLEND_ALPHA || blend_mode > ATHENA_BLEND_REPLACE))
+		return JS_ThrowRangeError(ctx, "Image.draw blendMode must be a Screen.BLEND_* constant");
 
 	if (!image_float_valid(width, 1) || !image_float_valid(height, 1) ||
 		!image_float_valid(startx, 1) || !image_float_valid(starty, 1) ||
@@ -523,8 +573,18 @@ static JSValue image_draw(JSContext *ctx, JSValueConst this_val, int argc,
 		x += ox + dx * c - dy * s - width / 2;
 		y += oy + dy * c + dx * s - height / 2;
 	}
-	athena_image_draw(image, x, y, width, height, startx, starty, endx, endy,
-		angle, color);
+	{
+		AthenaBlendMode prev_blend = ATHENA_BLEND_ALPHA;
+		if (has_blend) {
+			prev_blend = athena_graphics_get_blend_mode();
+			if ((AthenaBlendMode)blend_mode != prev_blend)
+				athena_graphics_set_blend_mode((AthenaBlendMode)blend_mode);
+		}
+		athena_image_draw(image, x, y, width, height, startx, starty, endx, endy,
+			angle, color);
+		if (has_blend && (AthenaBlendMode)blend_mode != prev_blend)
+			athena_graphics_set_blend_mode(prev_blend);
+	}
 	return JS_UNDEFINED;
 }
 

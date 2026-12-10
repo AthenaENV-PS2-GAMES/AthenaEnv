@@ -190,6 +190,41 @@ static bool sfx_rpc_ensure_bound(void) {
  * Sends native 14-bit SPU2 left/right voice volumes (0..0x3FFF) directly to
  * audsrv.irx (AUDSRV_SET_ADPCM_VOL), bypassing libaudsrv's 26-step 0..100 table.
  */
+/* Serialize all libaudsrv SIF RPCs against the streaming thread. */
+static int sfx_audsrv_is_playing(int channel, audsrv_adpcm_t *adpcm) {
+    sound_rpc_lock();
+    int r = audsrv_is_adpcm_playing(channel, adpcm);
+    sound_rpc_unlock();
+    return r;
+}
+
+static int sfx_audsrv_free(audsrv_adpcm_t *adpcm) {
+    sound_rpc_lock();
+    int r = audsrv_free_adpcm(adpcm);
+    sound_rpc_unlock();
+    return r;
+}
+
+static int sfx_audsrv_load(audsrv_adpcm_t *adpcm, void *buffer, int size) {
+    sound_rpc_lock();
+    int r = audsrv_load_adpcm(adpcm, buffer, size);
+    sound_rpc_unlock();
+    return r;
+}
+
+static int sfx_audsrv_play(int channel, audsrv_adpcm_t *adpcm) {
+    sound_rpc_lock();
+    int r = audsrv_ch_play_adpcm(channel, adpcm);
+    sound_rpc_unlock();
+    return r;
+}
+
+static void sfx_audsrv_set_vol_pan(int channel, int vol, int pan) {
+    sound_rpc_lock();
+    audsrv_adpcm_set_volume_and_pan(channel, vol, pan);
+    sound_rpc_unlock();
+}
+
 static void sfx_send_spu_levels(int channel, int spu_left, int spu_right) {
     if (spu_left < 0) spu_left = 0;
     if (spu_left > ATHENA_SOUND_SPU_MAX_VOLUME) spu_left = ATHENA_SOUND_SPU_MAX_VOLUME;
@@ -216,7 +251,7 @@ static void sfx_send_spu_levels(int channel, int spu_left, int spu_right) {
     /* Fallback to libaudsrv if RPC bind/call unexpectedly failed. */
     int vol = ((spu_left > spu_right ? spu_left : spu_right) * ATHENA_SOUND_MAX_VOLUME +
         ATHENA_SOUND_SPU_MAX_VOLUME / 2) / ATHENA_SOUND_SPU_MAX_VOLUME;
-    audsrv_adpcm_set_volume_and_pan(channel, vol, 0);
+    sfx_audsrv_set_vol_pan(channel, vol, 0);
     channel_spu_left[channel] = spu_left;
     channel_spu_right[channel] = spu_right;
 }
@@ -412,10 +447,10 @@ static bool sfx_evict_tail(void) {
         return false;
     for (int channel = 0; channel < ATHENA_SOUND_CHANNELS; channel++) {
         if (channel_owner[channel] == tail &&
-            (tail->loop || audsrv_is_adpcm_playing(channel, &tail->adpcm) != 0))
+            (tail->loop || sfx_audsrv_is_playing(channel, &tail->adpcm) != 0))
             return false;
     }
-    if (audsrv_free_adpcm(&tail->adpcm) != AUDSRV_ERR_NOERROR)
+    if (sfx_audsrv_free(&tail->adpcm) != AUDSRV_ERR_NOERROR)
         return false;
     for (int channel = 0; channel < ATHENA_SOUND_CHANNELS; channel++) {
         if (channel_owner[channel] == tail) {
@@ -465,7 +500,7 @@ static int sfx_upload_buffer(AthenaSfx *sfx, uint8_t *buffer, int size, const Ad
         return ATHENA_SOUND_ERR_SPU_MEMORY;
     }
 
-    status = audsrv_load_adpcm(&sfx->adpcm, buffer, size);
+    status = sfx_audsrv_load(&sfx->adpcm, buffer, size);
     /* The IOP keeps its own copy in SPU2 RAM; the EE buffer is not needed. */
     if (!sfx->memory) free(buffer);
     sfx->adpcm.buffer = NULL;
@@ -839,7 +874,7 @@ static bool sfx_channel_sounding(int channel) {
         return false;
     if (owner->loop)
         return true;
-    return audsrv_is_adpcm_playing(channel, &owner->adpcm) == 1;
+    return sfx_audsrv_is_playing(channel, &owner->adpcm) == 1;
 }
 
 /*
@@ -869,7 +904,7 @@ void athena_sfx_destroy(AthenaSfx *sfx) {
     }
     /* The IOP matches samples by address: a later allocation may reuse it. */
     if (current)
-        audsrv_free_adpcm(&sfx->adpcm);
+        sfx_audsrv_free(&sfx->adpcm);
     sfx_unlink(sfx);
     sfx_delete(sfx);
 }
@@ -897,7 +932,7 @@ static bool sfx_channel_idle(int channel) {
         return true;
     if (owner->loop)
         return channel_stopped[channel];
-    if (audsrv_is_adpcm_playing(channel, &owner->adpcm) == 1)
+    if (sfx_audsrv_is_playing(channel, &owner->adpcm) == 1)
         return false;
     sfx_release_channel(channel);
     return true;
@@ -918,7 +953,7 @@ static int sfx_start_lr(AthenaSfx *sfx, int channel, float left, float right) {
     int result;
 
     sfx_apply_channel_lr(channel, left, right);
-    result = audsrv_ch_play_adpcm(channel, &sfx->adpcm);
+    result = sfx_audsrv_play(channel, &sfx->adpcm);
     if (result == channel) {
         channel_owner[channel] = sfx;
         channel_stopped[channel] = false;
@@ -975,7 +1010,7 @@ int athena_sfx_is_playing(AthenaSfx *sfx, int channel) {
     if (channel_owner[channel] == sfx)
         return sfx_channel_sounding(channel);
     /* Loops are only known through their owner; one-shots by the IOP. */
-    return !sfx->loop && audsrv_is_adpcm_playing(channel, &sfx->adpcm) == 1;
+    return !sfx->loop && sfx_audsrv_is_playing(channel, &sfx->adpcm) == 1;
 }
 
 int athena_sfx_stop(AthenaSfx *sfx, int channel) {

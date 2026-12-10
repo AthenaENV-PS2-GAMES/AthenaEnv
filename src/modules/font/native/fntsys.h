@@ -59,6 +59,12 @@ void fntRelease(int id);
 /** Rasterization size of a font, in pixels. */
 int fntGetSize(int id);
 
+/** Sets or clears (fallbackId < 0) the fallback font for missing glyphs. 0 on success, -2 on cycle. */
+int fntSetFallback(int id, int fallbackId);
+
+/** Returns the fallback font id, or -1 if none. */
+int fntGetFallback(int id);
+
 /**
  * Re-reads the video mode (resolution, 4:3 or 16:9, interlaced frame mode)
  * for the glyph aspect ratio. Checked automatically before drawing; a

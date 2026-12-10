@@ -386,6 +386,20 @@ uint32_t athena_render_target_get_filter(const AthenaRenderTarget *rt);
 bool athena_render_target_bake_alpha(AthenaRenderTarget *rt);
 
 /*
+ * Converts RGB of a CT32 or CT24 render target to Rec.601 luminance grayscale
+ * in-place in VRAM via GS hardware channel shuffle. `amount` in [0.0, 1.0]
+ * blends between original color (0) and full grayscale (1), preserving Alpha.
+ * Returns true on success.
+ */
+bool athena_render_target_desaturate(AthenaRenderTarget *rt, float amount);
+
+/*
+ * Desaturates the currently active draw target (bound RenderTarget, or main
+ * framebuffer when none is bound) in-place in VRAM. Requires CT32 or CT24.
+ */
+bool athena_graphics_desaturate_screen(float amount);
+
+/*
  * Binds `rt` as the active draw target (updating FRAME, SCISSOR and XYOFFSET),
  * or restores the main framebuffer when `rt` is NULL (also issuing GS_TEXFLUSH).
  */
@@ -509,7 +523,8 @@ typedef enum {
 	ATHENA_IMAGE_LOAD_FORMAT = 2,
 	ATHENA_IMAGE_LOAD_DECODE = 3,
 	ATHENA_IMAGE_LOAD_SURFACE = 4,
-	ATHENA_IMAGE_LOAD_UPLOAD = 5
+	ATHENA_IMAGE_LOAD_UPLOAD = 5,
+	ATHENA_IMAGE_LOAD_TOO_LARGE = 6
 } AthenaImageLoadError;
 
 int load_image_ex(GSSURFACE* image, const char* path, bool delayed,

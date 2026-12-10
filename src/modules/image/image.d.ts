@@ -54,6 +54,8 @@ type ImageDrawOptions = {
     flipX?: boolean;
     /** Mirrors the sprite vertically, by swapping `starty` and `endy`. */
     flipY?: boolean;
+    /** Temporary 2D GS blend mode (`Screen.BLEND_ALPHA`, `BLEND_ADDITIVE`, `BLEND_MULTIPLY`, `BLEND_REPLACE`). */
+    blendMode?: number;
 };
 
 /** Options of `drawNinePatch()`: margins are in source texels. */
@@ -243,7 +245,7 @@ declare class Image {
 interface ImageLoadError {
     /** Path as it was requested. */
     path: string;
-    code: "open_failed" | "unsupported_format" | "decode_failed" | "surface_failed" | "upload_failed";
+    code: "open_failed" | "unsupported_format" | "decode_failed" | "surface_failed" | "upload_failed" | "too_large";
     /** `upload` is reported only for ImageList requests with an `upload` option. */
     stage: "open" | "decode" | "surface" | "upload";
     /** Human-readable description. */

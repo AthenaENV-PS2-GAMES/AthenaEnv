@@ -226,4 +226,20 @@ export function status() {
     return { port: c.port, connected: info.connected, formatted: info.formatted, freeBytes: info.freeBytes };
 }
 
+/**
+ * Formats the configured Memory Card asynchronously on a worker thread.
+ * Erases all saves on the card — callers should require explicit user
+ * confirmation before invoking this.
+ */
+export async function format() {
+    const c = requireConfig();
+    const MemoryCard = card();
+    try {
+        const info = MemoryCard.getInfo(c.port);
+        if (!info.connected) throw new SaveError("NO_CARD", `SaveGame: no memory card in slot ${c.port + 1}`);
+        await MemoryCard.formatAsync(c.port);
+        c.iconWritten = false;
+    } catch (e) { throw wrap(e, "SaveGame.format()"); }
+}
+
 export { SaveError as Error };

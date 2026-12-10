@@ -75,6 +75,8 @@ void athena_font_set_color(AthenaFont *font, Color color);
 void athena_font_set_align(AthenaFont *font, int align);
 void athena_font_set_outline(AthenaFont *font, float outline, Color color);
 void athena_font_set_dropshadow(AthenaFont *font, float dropshadow, Color color);
+/* Sets or clears (fallback == NULL) the TrueType fallback font. 0 ok, -1 invalid, -2 cycle. */
+int athena_font_set_fallback(AthenaFont *font, AthenaFont *fallback);
 
 float athena_font_get_scale(const AthenaFont *font);
 Color athena_font_get_color(const AthenaFont *font);

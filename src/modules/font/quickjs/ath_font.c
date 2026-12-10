@@ -15,12 +15,19 @@ static JSClassID font_class_id;
 static JSClassID render_class_id;
 static int font_system_initialized;
 static void font_finalizer(JSRuntime *rt, JSValue value);
+static void font_mark(JSRuntime *rt, JSValueConst value, JS_MarkFunc *mark_func);
 static void render_finalizer(JSRuntime *rt, JSValue value);
 static void render_mark(JSRuntime *rt, JSValueConst value, JS_MarkFunc *mark_func);
 static JSClassDef font_class = {
     "Font",
     .finalizer = font_finalizer,
+    .gc_mark = font_mark,
 };
+
+typedef struct {
+    AthenaFont *font;
+    JSValue fallback_ref;
+} FontData;
 /*
  * A FontRender holds its Font (font_ref) from C: gc_mark must report that
  * edge. Without it the cycle collector counts those references as external,
@@ -75,25 +82,41 @@ static int font_color(JSContext *ctx, JSValueConst value, Color *result)
     return 1;
 }
 
-/* Opaque of a Font after free(): using it throws instead of reading freed memory. */
-static AthenaFont font_freed;
-
-static AthenaFont *font_this(JSContext *ctx, JSValueConst value)
+static FontData *font_data_this(JSContext *ctx, JSValueConst value)
 {
-    AthenaFont *font = JS_GetOpaque2(ctx, value, font_class_id);
-    if (font == &font_freed) {
+    FontData *data = JS_GetOpaque2(ctx, value, font_class_id);
+    if (!data)
+        return NULL;
+    if (!data->font) {
         JS_ThrowTypeError(ctx, "Font was freed");
         return NULL;
     }
-    return font;
+    return data;
+}
+
+static AthenaFont *font_this(JSContext *ctx, JSValueConst value)
+{
+    FontData *data = font_data_this(ctx, value);
+    return data ? data->font : NULL;
+}
+
+static void font_mark(JSRuntime *rt, JSValueConst value, JS_MarkFunc *mark_func)
+{
+    FontData *data = JS_GetOpaque(value, font_class_id);
+    if (data)
+        JS_MarkValue(rt, data->fallback_ref, mark_func);
 }
 
 static void font_finalizer(JSRuntime *rt, JSValue value)
 {
-    AthenaFont *font = JS_GetOpaque(value, font_class_id);
-    if (font && font != &font_freed)
-        athena_font_destroy(font);
-    JS_SetOpaque(value, NULL);
+    FontData *data = JS_GetOpaque(value, font_class_id);
+    if (data) {
+        if (data->font)
+            athena_font_destroy(data->font);
+        JS_FreeValueRT(rt, data->fallback_ref);
+        free(data);
+        JS_SetOpaque(value, NULL);
+    }
 }
 
 /* Reads the optional { size } of the constructor; 0 when absent. */
@@ -141,20 +164,30 @@ static JSValue font_load_error(JSContext *ctx, const char *path, int error)
 static JSValue font_wrap(JSContext *ctx, JSValueConst new_target, AthenaFont *font)
 {
     JSValue proto, object;
+    FontData *data;
 
+    data = calloc(1, sizeof(*data));
+    if (!data) {
+        athena_font_destroy(font);
+        return JS_ThrowOutOfMemory(ctx);
+    }
     proto = JS_IsUndefined(new_target) ? JS_GetClassProto(ctx, font_class_id) :
         JS_GetPropertyStr(ctx, new_target, "prototype");
     if (JS_IsException(proto)) {
+        free(data);
         athena_font_destroy(font);
         return proto;
     }
     object = JS_NewObjectProtoClass(ctx, proto, font_class_id);
     JS_FreeValue(ctx, proto);
     if (JS_IsException(object)) {
+        free(data);
         athena_font_destroy(font);
         return object;
     }
-    JS_SetOpaque(object, font);
+    data->font = font;
+    data->fallback_ref = JS_NULL;
+    JS_SetOpaque(object, data);
     return object;
 }
 
@@ -222,13 +255,15 @@ static JSValue font_ctor(JSContext *ctx, JSValueConst new_target, int argc,
 static JSValue font_free(JSContext *ctx, JSValueConst this_val, int argc,
     JSValueConst *argv)
 {
-    AthenaFont *font = JS_GetOpaque2(ctx, this_val, font_class_id);
+    FontData *data = JS_GetOpaque2(ctx, this_val, font_class_id);
 
-    if (!font)
+    if (!data)
         return JS_EXCEPTION;   /* not a Font: JS_GetOpaque2 threw */
-    if (font != &font_freed) {
-        athena_font_destroy(font);
-        JS_SetOpaque(this_val, &font_freed);
+    if (data->font) {
+        athena_font_destroy(data->font);
+        data->font = NULL;
+        JS_FreeValue(ctx, data->fallback_ref);
+        data->fallback_ref = JS_NULL;
     }
     return JS_UNDEFINED;
 }
@@ -323,6 +358,48 @@ static JSValue render_print(JSContext *ctx, JSValueConst this_val, int argc,
     if (!data->render->font)
         return JS_EXCEPTION;
     athena_font_render_print(data->render, x, y);
+    return JS_UNDEFINED;
+}
+
+static JSValue font_get_fallback(JSContext *ctx, JSValueConst this_val)
+{
+    FontData *data = font_data_this(ctx, this_val);
+    if (!data)
+        return JS_EXCEPTION;
+    if (!JS_IsNull(data->fallback_ref) &&
+        data->font->type == ATHENA_FONT_TYPE_TRUETYPE &&
+        fntGetFallback(data->font->id) < 0) {
+        JS_FreeValue(ctx, data->fallback_ref);
+        data->fallback_ref = JS_NULL;
+    }
+    return JS_DupValue(ctx, data->fallback_ref);
+}
+
+static JSValue font_set_fallback(JSContext *ctx, JSValueConst this_val,
+    JSValueConst value)
+{
+    FontData *data = font_data_this(ctx, this_val);
+    AthenaFont *fb;
+    int rc;
+
+    if (!data)
+        return JS_EXCEPTION;
+    if (JS_IsNull(value) || JS_IsUndefined(value)) {
+        athena_font_set_fallback(data->font, NULL);
+        JS_FreeValue(ctx, data->fallback_ref);
+        data->fallback_ref = JS_NULL;
+        return JS_UNDEFINED;
+    }
+    fb = font_this(ctx, value);
+    if (!fb)
+        return JS_EXCEPTION;
+    rc = athena_font_set_fallback(data->font, fb);
+    if (rc == -2)
+        return JS_ThrowRangeError(ctx, "Font.fallback cannot form a cycle");
+    if (rc < 0)
+        return JS_ThrowTypeError(ctx, "Font.fallback requires TrueType fonts");
+    JS_FreeValue(ctx, data->fallback_ref);
+    data->fallback_ref = JS_DupValue(ctx, value);
     return JS_UNDEFINED;
 }
 
@@ -484,14 +561,15 @@ enum {
  */
 static int font_preload_slice(JSContext *ctx, JSValueConst *data)
 {
-    AthenaFont *font = JS_GetOpaque(data[PRELOAD_FONT], font_class_id);
+    FontData *fdata = JS_GetOpaque(data[PRELOAD_FONT], font_class_id);
+    AthenaFont *font = fdata ? fdata->font : NULL;
     const char *text;
     int32_t offset;
     double budget;
     JSValue next[PRELOAD_COUNT];
     int done, i, position;
 
-    if (!font || font == &font_freed) {
+    if (!font) {
         JSValue error;
         JS_ThrowTypeError(ctx, "Font.preload: the Font was freed");
         error = JS_GetException(ctx);
@@ -887,6 +965,7 @@ static const JSCFunctionListEntry font_proto[] = {
     JS_CGETSET_MAGIC_DEF("align", font_get_color, font_set_color, 3),
     JS_CGETSET_MAGIC_DEF("size", font_get_number, NULL, 3),
     JS_CGETSET_MAGIC_DEF("lineHeight", font_get_number, NULL, 4),
+    JS_CGETSET_DEF("fallback", font_get_fallback, font_set_fallback),
     JS_CFUNC_DEF("print", 3, font_print),
     JS_CFUNC_DEF("free", 0, font_free),
     JS_CFUNC_DEF("getTextSize", 1, font_size),

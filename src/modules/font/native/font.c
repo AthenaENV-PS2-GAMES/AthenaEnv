@@ -189,6 +189,20 @@ void athena_font_set_dropshadow(AthenaFont *font, float dropshadow, Color color)
     font->dropshadow_color = color;
 }
 
+int athena_font_set_fallback(AthenaFont *font, AthenaFont *fallback) {
+    if (!font)
+        return -1;
+    if (!fallback) {
+        if (font->type != ATHENA_FONT_TYPE_TRUETYPE)
+            return 0;
+        return fntSetFallback(font->id, -1);
+    }
+    if (font->type != ATHENA_FONT_TYPE_TRUETYPE ||
+        fallback->type != ATHENA_FONT_TYPE_TRUETYPE)
+        return -1;
+    return fntSetFallback(font->id, fallback->id);
+}
+
 float athena_font_get_scale(const AthenaFont *font) {
     return font ? font->scale : 0.0f;
 }

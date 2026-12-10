@@ -98,6 +98,9 @@ typedef struct
     /// Changes whenever the glyphs move (cache flushed), to invalidate text layouts
     unsigned generation;
 
+    /// Optional fallback font slot id for missing glyphs (-1 if none)
+    int fallbackId;
+
     FT_Bool kerning;
 } font_t;
 
@@ -252,10 +255,19 @@ static void fntInitSlot(font_t *font)
 {
     memset(font, 0, sizeof(*font));
     font->cacheMaxPageID = -1;
+    font->fallbackId = -1;
 }
 
 static void fntDeleteSlot(font_t *font)
 {
+    int deletedId = (int)(font - fonts);
+    for (int i = 0; i < FNT_MAX_COUNT; i++) {
+        if (fonts[i].isValid && fonts[i].fallbackId == deletedId) {
+            fonts[i].fallbackId = -1;
+            fntCacheFlush(&fonts[i]);
+        }
+    }
+
     // free the glyph cache, atlases, unload the font
     fntCacheFlush(font);
 
@@ -472,6 +484,44 @@ int fntGetSize(int id)
     return font ? font->size : 0;
 }
 
+int fntSetFallback(int id, int fallbackId)
+{
+    font_t *font = fntGet(id);
+    if (!font)
+        return -1;
+    if (fallbackId < 0) {
+        if (font->fallbackId != -1) {
+            font->fallbackId = -1;
+            fntCacheFlush(font);
+        }
+        return 0;
+    }
+    if (!fntGet(fallbackId))
+        return -1;
+
+    int cur = fallbackId;
+    for (int steps = 0; steps < FNT_MAX_COUNT && cur >= 0; steps++) {
+        if (cur == id)
+            return -2;
+        font_t *fb = fntGet(cur);
+        if (!fb)
+            break;
+        cur = fb->fallbackId;
+    }
+
+    if (font->fallbackId != fallbackId) {
+        font->fallbackId = fallbackId;
+        fntCacheFlush(font);
+    }
+    return 0;
+}
+
+int fntGetFallback(int id)
+{
+    font_t *font = fntGet(id);
+    return font ? font->fallbackId : -1;
+}
+
 static atlas_t *fntNewAtlas(font_t *font)
 {
     atlas_t *atl = atlasNew(font->atlasSize, font->atlasSize, GS_PSM_T8);
@@ -484,10 +534,8 @@ static atlas_t *fntNewAtlas(font_t *font)
     return atl;
 }
 
-static int fntGlyphAtlasPlace(font_t *font, fnt_glyph_cache_entry_t *glyph)
+static int fntGlyphAtlasPlace(font_t *font, FT_GlyphSlot slot, fnt_glyph_cache_entry_t *glyph)
 {
-    FT_GlyphSlot slot = font->face->glyph;
-
     if (slot->bitmap.width == 0 || slot->bitmap.rows == 0) {
         // no bitmap glyph, just skip
         return 1;
@@ -533,21 +581,40 @@ static fnt_glyph_cache_entry_t *fntCacheGlyph(font_t *font, uint32_t gid)
     if (!font->face)
         return NULL;
 
-    if (FT_Load_Char(font->face, gid, FT_LOAD_RENDER))
+    FT_Face useFace = font->face;
+    FT_UInt gindex = FT_Get_Char_Index(font->face, gid);
+    if (gindex == 0) {
+        int cur = font->fallbackId;
+        for (int depth = 0; depth < 4 && cur >= 0; depth++) {
+            font_t *fb = fntGet(cur);
+            if (!fb || !fb->face)
+                break;
+            FT_UInt fbIndex = FT_Get_Char_Index(fb->face, gid);
+            if (fbIndex != 0) {
+                useFace = fb->face;
+                gindex = fbIndex;
+                break;
+            }
+            cur = fb->fallbackId;
+        }
+    }
+
+    if (FT_Load_Glyph(useFace, gindex, FT_LOAD_RENDER))
         return NULL;
+
+    FT_GlyphSlot slot = useFace->glyph;
 
     // find atlas placement for the glyph
-    if (!fntGlyphAtlasPlace(font, glyph))
+    if (!fntGlyphAtlasPlace(font, slot, glyph))
         return NULL;
 
-    FT_GlyphSlot slot = font->face->glyph;
     glyph->width = slot->bitmap.width;
     glyph->height = slot->bitmap.rows;
     glyph->shx = slot->advance.x;
     glyph->shy = slot->advance.y;
     glyph->ox = slot->bitmap_left;
     glyph->oy = -slot->bitmap_top;
-    glyph->index = slot->glyph_index;
+    glyph->index = (useFace == font->face) ? slot->glyph_index : 0;
 
     glyph->isValid = 1;
 
