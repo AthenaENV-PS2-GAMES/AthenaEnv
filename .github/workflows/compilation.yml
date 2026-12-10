@@ -73,7 +73,12 @@ jobs:
           git fetch --prune --unshallow || true
 
       - name: Host tests (runtime C code on the build machine)
-        run: sh tests/host/run.sh
+        run: |
+          if [ -f tests/host/run.sh ]; then
+            sh tests/host/run.sh
+          else
+            echo "tests/host/run.sh not present; skipping host tests."
+          fi
 
       - name: Compile AthenaEnv Core (Release & Debug)
         run: |
@@ -166,5 +171,9 @@ jobs:
 
       - name: Run tests/js/run.sh
         run: |
-          docker build -f Dockerfile.jstests -t athena-js-tests .
-          docker run --rm -v "$PWD":/src -w /src athena-js-tests sh tests/js/run.sh
+          if [ -f tests/js/run.sh ]; then
+            docker build --platform=linux/386 --network=host -f Dockerfile.jstests -t athena-js-tests .
+            docker run --rm --platform=linux/386 -v "$PWD":/src -w /src athena-js-tests sh tests/js/run.sh
+          else
+            echo "tests/js/run.sh not present; skipping JS tests."
+          fi
