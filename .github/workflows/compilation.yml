@@ -82,6 +82,8 @@ jobs:
 
       - name: Compile AthenaEnv Core (Release & Debug)
         run: |
+          apk add --no-cache nodejs
+          node tools/modules.js configure --defaults
           chmod +x build-exports.sh
           make clean all
           make debug
