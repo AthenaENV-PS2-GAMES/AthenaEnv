@@ -5,6 +5,7 @@
 
 #include <athena/debug.h>
 #include <athena/iop_manager.h>
+#include <athena/mutex.h>
 #include <athena/sound.h>
 
 #include "sound_internal.h"
@@ -17,6 +18,19 @@ static bool audsrv_ready;
 /* audsrv_init() was called for the driver now resident on the IOP. */
 static bool audsrv_attempted;
 static uint32_t audsrv_generation;
+static AthenaMutex *rpc_lock;
+
+void sound_rpc_lock(void) {
+    if (!rpc_lock)
+        rpc_lock = athena_mutex_core_create();
+    if (rpc_lock)
+        athena_mutex_core_lock(rpc_lock);
+}
+
+void sound_rpc_unlock(void) {
+    if (rpc_lock)
+        athena_mutex_core_unlock(rpc_lock);
+}
 
 /*
  * audsrv's init/end callbacks in the IOP manager. They run whenever the
@@ -42,6 +56,8 @@ static int sound_audsrv_started(void *module) {
     }
     audsrv_ready = true;
     audsrv_generation++;
+    if (!rpc_lock)
+        rpc_lock = athena_mutex_core_create();
     /* The driver's _start already ran audsrv_adpcm_init(): voices are off. */
     sound_sfx_forget_session();
     sound_stream_audsrv_started();

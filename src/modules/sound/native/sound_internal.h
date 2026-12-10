@@ -13,6 +13,14 @@
 uint32_t sound_iop_generation(void);
 
 /*
+ * Serializes direct SIF RPC calls to audsrv.irx against libaudsrv calls made
+ * from the streaming thread (libaudsrv's internal semaphore only guards its
+ * own SifRpcClientData_t, not external clients bound to AUDSRV_IRX_RPC_ID).
+ */
+void sound_rpc_lock(void);
+void sound_rpc_unlock(void);
+
+/*
  * `path` made absolute with the current directory (malloc'd), so a file
  * reopened after an IOP reset is found even if the script changed directory.
  */

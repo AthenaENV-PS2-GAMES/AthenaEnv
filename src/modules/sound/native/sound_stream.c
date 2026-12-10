@@ -1141,17 +1141,53 @@ static uint32_t player_frame_at(AthenaSoundStream *stream, int64_t heard) {
     return frame < stream->total_frames ? frame : stream->total_frames;
 }
 
+static int stream_audsrv_queued(void) {
+    sound_rpc_lock();
+    int r = audsrv_queued();
+    sound_rpc_unlock();
+    return r;
+}
+static int stream_audsrv_available(void) {
+    sound_rpc_lock();
+    int r = audsrv_available();
+    sound_rpc_unlock();
+    return r;
+}
+static void stream_audsrv_set_volume(int volume) {
+    sound_rpc_lock();
+    audsrv_set_volume(volume);
+    sound_rpc_unlock();
+}
+static int stream_audsrv_set_format(struct audsrv_fmt_t *fmt) {
+    sound_rpc_lock();
+    int r = audsrv_set_format(fmt);
+    sound_rpc_unlock();
+    return r;
+}
+static int stream_audsrv_play_audio(const char *chunk, int bytes) {
+    sound_rpc_lock();
+    int r = audsrv_play_audio(chunk, bytes);
+    sound_rpc_unlock();
+    return r;
+}
+static int stream_audsrv_stop_audio(void) {
+    sound_rpc_lock();
+    int r = audsrv_stop_audio();
+    sound_rpc_unlock();
+    return r;
+}
+
 /* Playback of the current stream will continue from the frame being heard. */
 static void player_keep_heard_position(void) {
     AthenaSoundStream *stream = player.current;
 
     if (stream && player.state == PLAYER_PLAYING && !player.format_pending)
-        stream_request_seek(stream, player_frame_at(stream, player_heard(audsrv_queued())));
+        stream_request_seek(stream, player_frame_at(stream, player_heard(stream_audsrv_queued())));
 }
 
 static void player_set_volume(int volume) {
     if (player.applied_volume != volume && athena_sound_ready()) {
-        audsrv_set_volume(volume);
+        stream_audsrv_set_volume(volume);
         player.applied_volume = volume;
     }
 }
@@ -1258,7 +1294,7 @@ static void player_finish_fade(void) {
 
 static void player_write_silence(uint32_t bytes) {
     memset(silence_chunk, player.bits == 8 ? 0x80 : 0, bytes);
-    audsrv_play_audio(silence_chunk, (int)bytes);
+    stream_audsrv_play_audio(silence_chunk, (int)bytes);
     player.written += bytes;
 }
 
@@ -1293,7 +1329,7 @@ static void player_feed(uint32_t bytes, int queued) {
         player_apply_gain(block->data + block->sent, count);
         player_add_segment(stream, SEGMENT_DATA, frame,
             block->sent == 0 && (block->flags & BLOCK_WRAP));
-        audsrv_play_audio(block->data + block->sent, (int)count);
+        stream_audsrv_play_audio(block->data + block->sent, (int)count);
         player.written += count;
         block->sent += count;
         player.queued_bytes -= count;
@@ -1397,12 +1433,12 @@ static void stream_feeder(void *arg) {
         player_unlock();
 
         if (exiting) {
-            audsrv_stop_audio();
+            stream_audsrv_stop_audio();
             break;
         }
         if (set_format) {
             /* Validated at open; also resets the ring's read and write heads. */
-            if (audsrv_set_format(&format) != AUDSRV_ERR_NOERROR) {
+            if (stream_audsrv_set_format(&format) != AUDSRV_ERR_NOERROR) {
                 dbgprintf("[Sound] audsrv_set_format(%d, %d, %d) failed\n",
                     format.freq, format.bits, format.channels);
                 player_lock();
@@ -1412,9 +1448,9 @@ static void stream_feeder(void *arg) {
             }
         }
         if (volume >= 0)
-            audsrv_set_volume(volume);
+            stream_audsrv_set_volume(volume);
 
-        available = audsrv_available();
+        available = stream_audsrv_available();
         /*
          * Never fill the ring completely: with the write position on the read
          * position audsrv reports 0 queued (and 0 available), so the heard
@@ -1438,7 +1474,7 @@ static void stream_feeder(void *arg) {
             uint32_t sleep_us = (uint32_t)(((uint64_t)missing * 1000000) / player.bytes_per_second);
 
             player_lock();
-            player_process_heard(player_heard(audsrv_queued()));
+            player_process_heard(player_heard(stream_audsrv_queued()));
             player_unlock();
             if (sleep_us < STREAM_MIN_SLEEP_US)
                 sleep_us = STREAM_MIN_SLEEP_US;
@@ -1452,13 +1488,13 @@ static void stream_feeder(void *arg) {
 
         /* Held across the RPCs so the position can be read consistently. */
         player_lock();
-        queued = audsrv_queued();
+        queued = stream_audsrv_queued();
         if (player.state == PLAYER_PLAYING && player.current && !player.format_pending)
             player_feed(bytes, queued);
         else if (player.state == PLAYER_DRAINING)
             player_feed_drain(bytes);
         if (player.state != PLAYER_IDLE)
-            player_process_heard(player_heard(audsrv_queued()));
+            player_process_heard(player_heard(stream_audsrv_queued()));
         player_unlock();
     }
 
@@ -1824,7 +1860,7 @@ uint32_t athena_sound_stream_get_position(AthenaSoundStream *stream) {
     player_lock();
     if (player.current == stream && !player.format_pending &&
         (player.state == PLAYER_PLAYING || (player.state == PLAYER_DRAINING && player.end_pending)))
-        frame = player_frame_at(stream, player_heard(audsrv_queued()));
+        frame = player_frame_at(stream, player_heard(stream_audsrv_queued()));
     else
         frame = stream->resume_frame;
     player_unlock();

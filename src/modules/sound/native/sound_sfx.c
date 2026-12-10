@@ -199,17 +199,20 @@ static void sfx_send_spu_levels(int channel, int spu_left, int spu_right) {
     if (channel_spu_left[channel] == spu_left && channel_spu_right[channel] == spu_right)
         return;
 
+    sound_rpc_lock();
     if (sfx_rpc_ensure_bound()) {
         sfx_rpc_buf[0] = channel;
         sfx_rpc_buf[1] = spu_left;
         sfx_rpc_buf[2] = spu_right;
         if (SifCallRpc(&sfx_rpc_cd, AUDSRV_RPC_SET_ADPCM_VOL, 0,
                 sfx_rpc_buf, 12, sfx_rpc_buf, 4, NULL, NULL) >= 0) {
+            sound_rpc_unlock();
             channel_spu_left[channel] = spu_left;
             channel_spu_right[channel] = spu_right;
             return;
         }
     }
+    sound_rpc_unlock();
     /* Fallback to libaudsrv if RPC bind/call unexpectedly failed. */
     int vol = ((spu_left > spu_right ? spu_left : spu_right) * ATHENA_SOUND_MAX_VOLUME +
         ATHENA_SOUND_SPU_MAX_VOLUME / 2) / ATHENA_SOUND_SPU_MAX_VOLUME;
