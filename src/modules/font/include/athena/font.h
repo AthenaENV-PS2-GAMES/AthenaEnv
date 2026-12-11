@@ -27,9 +27,11 @@ typedef struct AthenaFont {
     int size;               /* TrueType rasterization size in pixels */
     Color color;
     float scale;
+    float aspect;           /* TrueType: vertical stretch of the glyphs relative to scale (1 = uniform, default) */
     int align;
     float outline;
     Color outline_color;
+    int outline_quality;    /* TrueType outline shape: 0 = 4 diagonal copies (default), 1 = 8 on a circle, 2 = 16 on a circle */
     float dropshadow;
     Color dropshadow_color;
 } AthenaFont;

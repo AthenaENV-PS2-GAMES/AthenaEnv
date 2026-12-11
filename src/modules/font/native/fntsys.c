@@ -677,24 +677,24 @@ static int fntCountLines(const char *text)
     return lines;
 }
 
-static int fntLineHeight(font_t *font, float scale)
+static int fntLineHeight(font_t *font, float scale, float aspect)
 {
     int height = (int)(font->face->size->metrics.height >> 6);
 
     // glyphs are rasterized at twice the height in interlaced frame mode
     if (fntVideo.frame == 1)
         height /= 2;
-    return (int)(height * scale);
+    return (int)(height * scale * aspect);
 }
 
-int fntGetLineHeight(int id, float scale)
+int fntGetLineHeight(int id, float scale, float aspect)
 {
     font_t *font = fntGet(id);
 
     if (!font)
         return 0;
     fntCheckVideoMode();
-    return fntLineHeight(font, scale);
+    return fntLineHeight(font, scale, aspect);
 }
 
 /*
@@ -721,6 +721,7 @@ struct fnt_layout
     short aligned;
     size_t width, height;
     float scale;
+    float aspect;   // vertical stretch of the glyphs relative to scale
     int valid;
 
     fnt_quad_t *quads;
@@ -739,6 +740,9 @@ struct fnt_layout
     // box of every quad, relative to the origin: culls the whole text
     float x0, y0, x1, y1;
 };
+
+/// Most outline copies of a text (outlineQuality 2)
+#define FNT_OUTLINE_MAX_COPIES 16
 
 /** One copy of the text: an outline or shadow offset, and its colour */
 typedef struct
@@ -784,7 +788,7 @@ static int fntLayoutReserve(fnt_layout_t *layout, int count)
 }
 
 static void fntLayoutAddGlyph(fnt_layout_t *layout, font_t *font, fnt_glyph_cache_entry_t *glyph,
-    int pen_x, int pen_y, float scale)
+    int pen_x, int pen_y, float scale, float aspect)
 {
     fnt_quad_t *quad;
     int aid;
@@ -798,11 +802,11 @@ static void fntLayoutAddGlyph(fnt_layout_t *layout, font_t *font, fnt_glyph_cach
     quad->atlas = aid;
     quad->x1 = (float)pen_x + ((float)glyph->ox * scale) - 0.5f;
     if (fntVideo.frame == 1) {
-        quad->y1 = ((float)pen_y + ((float)glyph->oy / 2.0f) * scale) - 0.5f;
-        quad->y2 = quad->y1 + ((float)glyph->height / 2.0f) * scale;
+        quad->y1 = ((float)pen_y + ((float)glyph->oy / 2.0f) * scale * aspect) - 0.5f;
+        quad->y2 = quad->y1 + ((float)glyph->height / 2.0f) * scale * aspect;
     } else {
-        quad->y1 = (float)pen_y + ((float)glyph->oy * scale) - 0.5f;
-        quad->y2 = quad->y1 + ((float)glyph->height * scale);
+        quad->y1 = (float)pen_y + ((float)glyph->oy * scale * aspect) - 0.5f;
+        quad->y2 = quad->y1 + ((float)glyph->height * scale * aspect);
     }
     /* x1/y1 sit half a pixel back, so the quad spans exactly the glyph's pixels; one less dropped 1-pixel glyphs. */
     quad->x2 = quad->x1 + ((float)glyph->width * scale);
@@ -845,10 +849,10 @@ static void fntLayoutGroup(fnt_layout_t *layout, font_t *font)
 }
 
 static int fntLayoutBuild(fnt_layout_t *layout, font_t *font, int id, short aligned,
-    size_t width, size_t height, const char *string, float scale)
+    size_t width, size_t height, const char *string, float scale, float aspect)
 {
-    int line_height = fntLineHeight(font, scale);
-    int text_height = (int)(font->size * scale) + (fntCountLines(string) - 1) * line_height;
+    int line_height = fntLineHeight(font, scale, aspect);
+    int text_height = (int)(font->size * scale * aspect) + (fntCountLines(string) - 1) * line_height;
     int x = 0, y = 0;
 
     layout->valid = 0;
@@ -864,7 +868,7 @@ static int fntLayoutBuild(fnt_layout_t *layout, font_t *font, int id, short alig
     else if (aligned & ALIGN_BOTTOM)
         y += (int)height - text_height;
     else
-        y += ((int)(font->size * scale) - 2);
+        y += ((int)(font->size * scale * aspect) - 2);
 
     int pen_x = fntAlignLine(font, scale, string, x, aligned);
     int xmax = x + width;
@@ -897,7 +901,7 @@ static int fntLayoutBuild(fnt_layout_t *layout, font_t *font, int id, short alig
         }
 
         if (glyph->allocation)
-            fntLayoutAddGlyph(layout, font, glyph, pen_x, y, scale);
+            fntLayoutAddGlyph(layout, font, glyph, pen_x, y, scale, aspect);
 
         pen_x += ((int)(glyph->shx * scale) >> 6);
     }
@@ -918,13 +922,14 @@ static int fntLayoutBuild(fnt_layout_t *layout, font_t *font, int id, short alig
     layout->width = width;
     layout->height = height;
     layout->scale = scale;
+    layout->aspect = aspect;
     layout->endX = pen_x;
     layout->valid = 1;
     return 1;
 }
 
 int fntLayout(fnt_layout_t *layout, int id, short aligned, size_t width, size_t height,
-    const char *string, float scale)
+    const char *string, float scale, float aspect)
 {
     font_t *font = fntGet(id);
 
@@ -934,11 +939,11 @@ int fntLayout(fnt_layout_t *layout, int id, short aligned, size_t width, size_t 
     if (!font || !string)
         return 0;
     fntCheckVideoMode();
-    return fntLayoutBuild(layout, font, id, aligned, width, height, string, scale);
+    return fntLayoutBuild(layout, font, id, aligned, width, height, string, scale, aspect);
 }
 
 int fntLayoutMatches(const fnt_layout_t *layout, int id, short aligned, size_t width,
-    size_t height, float scale)
+    size_t height, float scale, float aspect)
 {
     font_t *font = fntGet(id);
 
@@ -948,7 +953,7 @@ int fntLayoutMatches(const fnt_layout_t *layout, int id, short aligned, size_t w
     fntCheckVideoMode();
     return layout->id == id && layout->generation == font->generation &&
         layout->aligned == aligned && layout->width == width &&
-        layout->height == height && layout->scale == scale;
+        layout->height == height && layout->scale == scale && layout->aspect == aspect;
 }
 
 /* Glyphs converted per draw_tex_rect_list() call under a rotating view. */
@@ -1126,9 +1131,9 @@ static void fntEmitPasses(const fnt_layout_t *layout, const fnt_pass_t *passes, 
 }
 
 void fntLayoutDraw(const fnt_layout_t *layout, int x, int y, u64 colour, float outline,
-    u64 outline_colour, float dropshadow, u64 dropshadow_colour)
+    u64 outline_colour, int outline_quality, float dropshadow, u64 dropshadow_colour)
 {
-    fnt_pass_t passes[5];
+    fnt_pass_t passes[FNT_OUTLINE_MAX_COPIES + 1];
     int pass_count = 0, p;
     AthenaViewCuller culler;
 
@@ -1154,9 +1159,19 @@ void fntLayoutDraw(const fnt_layout_t *layout, int x, int y, u64 colour, float o
     }
 
     if (outline > 0.0f) {
-        const float offsets[4][2] = { {outline, outline}, {outline, -outline}, {-outline, outline}, {-outline, -outline} };
-        for (p = 0; p < 4; p++)
-            passes[pass_count++] = (fnt_pass_t){ offsets[p][0], offsets[p][1], outline_colour };
+        if (outline_quality <= 0) {
+            // legacy: the four diagonals
+            const float offsets[4][2] = { {outline, outline}, {outline, -outline}, {-outline, outline}, {-outline, -outline} };
+            for (p = 0; p < 4; p++)
+                passes[pass_count++] = (fnt_pass_t){ offsets[p][0], offsets[p][1], outline_colour };
+        } else {
+            // copies evenly spaced on a circle of radius `outline`: a round outline with no gaps on the sides
+            const int copies = outline_quality == 1 ? 8 : FNT_OUTLINE_MAX_COPIES;
+            for (p = 0; p < copies; p++) {
+                const float angle = (2.0f * (float)M_PI * (float)p) / (float)copies;
+                passes[pass_count++] = (fnt_pass_t){ outline * cosf(angle), outline * sinf(angle), outline_colour };
+            }
+        }
     } else if (dropshadow > 0.0f) {
         passes[pass_count++] = (fnt_pass_t){ dropshadow, dropshadow, dropshadow_colour };
     }
@@ -1178,15 +1193,15 @@ void fntLayoutDraw(const fnt_layout_t *layout, int x, int y, u64 colour, float o
 
 int fntRenderString(int id, int x, int y, short aligned, size_t width, size_t height, const char *string, float scale, u64 colour)
 {
-    if (!fntLayout(&fntScratch, id, aligned, width, height, string, scale))
+    if (!fntLayout(&fntScratch, id, aligned, width, height, string, scale, 1.0f))
         return x;
-    fntLayoutDraw(&fntScratch, x, y, colour, 0.0f, 0, 0.0f, 0);
+    fntLayoutDraw(&fntScratch, x, y, colour, 0.0f, 0, 0, 0.0f, 0);
     return x + fntScratch.endX;
 }
 
-int fntRenderStringPlus(int id, int x, int y, short aligned, size_t width, size_t height, const char *string, float scale, u64 colour, float outline, u64 outline_colour, float dropshadow, u64 dropshadow_colour) {
-    if (fntLayout(&fntScratch, id, aligned, width, height, string, scale))
-        fntLayoutDraw(&fntScratch, x, y, colour, outline, outline_colour, dropshadow, dropshadow_colour);
+int fntRenderStringPlus(int id, int x, int y, short aligned, size_t width, size_t height, const char *string, float scale, u64 colour, float outline, u64 outline_colour, int outline_quality, float dropshadow, u64 dropshadow_colour, float aspect) {
+    if (fntLayout(&fntScratch, id, aligned, width, height, string, scale, aspect))
+        fntLayoutDraw(&fntScratch, x, y, colour, outline, outline_colour, outline_quality, dropshadow, dropshadow_colour);
     return 0;
 }
 
@@ -1234,13 +1249,13 @@ int fntCalcDimensions(int id, float scale, const char *str)
     return width;
 }
 
-Coords fntGetTextSize(int id, const char* text, float scale) {
+Coords fntGetTextSize(int id, const char* text, float scale, float aspect) {
     font_t *font = fntGet(id);
     Coords size = { 0, 0 };
 
     if (!font || !text)
         return size;
     size.width = fntCalcDimensions(id, scale, text);
-    size.height = (int)(font->size * scale) + (fntCountLines(text) - 1) * fntLineHeight(font, scale);
+    size.height = (int)(font->size * scale * aspect) + (fntCountLines(text) - 1) * fntLineHeight(font, scale, aspect);
 	return size;
 }

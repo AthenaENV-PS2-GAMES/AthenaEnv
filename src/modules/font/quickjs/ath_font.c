@@ -412,6 +412,8 @@ static JSValue font_get_number(JSContext *ctx, JSValueConst this_val,
     if (magic == 0) return JS_NewFloat32(ctx, font->scale);
     if (magic == 1) return JS_NewFloat32(ctx, font->outline);
     if (magic == 3) return JS_NewInt32(ctx, font->size);
+    if (magic == 5) return JS_NewInt32(ctx, font->outline_quality);
+    if (magic == 6) return JS_NewFloat32(ctx, font->aspect);
     if (magic == 4) return JS_NewInt32(ctx, athena_font_get_line_height(font));
     return JS_NewFloat32(ctx, font->dropshadow);
 }
@@ -423,6 +425,18 @@ static JSValue font_set_number(JSContext *ctx, JSValueConst this_val,
     float number;
     if (!font || !font_number(ctx, value, &number, "Font property", 1))
         return JS_EXCEPTION;
+    if (magic == 6) {
+        if (!(number >= 0.25f && number <= 4.0f))
+            return JS_ThrowRangeError(ctx, "Font.aspect must be between 0.25 and 4");
+        font->aspect = number;
+        return JS_UNDEFINED;
+    }
+    if (magic == 5) {
+        if (number != (float)(int)number || number < 0 || number > 2)
+            return JS_ThrowRangeError(ctx, "Font.outlineQuality must be 0, 1 or 2");
+        font->outline_quality = (int)number;
+        return JS_UNDEFINED;
+    }
     if (magic == 0) font->scale = number;
     else if (magic == 1) font->outline = number;
     else font->dropshadow = number;
@@ -958,6 +972,8 @@ static const JSCFunctionListEntry font_proto[] = {
     JS_CGETSET_MAGIC_DEF("dropshadow", font_get_number, font_set_number, 2),
     JS_CGETSET_MAGIC_DEF("color", font_get_color, font_set_color, 0),
     JS_CGETSET_MAGIC_DEF("outlineColor", font_get_color, font_set_color, 1),
+    JS_CGETSET_MAGIC_DEF("outlineQuality", font_get_number, font_set_number, 5),
+    JS_CGETSET_MAGIC_DEF("aspect", font_get_number, font_set_number, 6),
     JS_CGETSET_MAGIC_DEF("dropshadowColor", font_get_color, font_set_color, 2),
     /* Original names, kept for existing scripts. */
     JS_CGETSET_MAGIC_DEF("outline_color", font_get_color, font_set_color, 1),

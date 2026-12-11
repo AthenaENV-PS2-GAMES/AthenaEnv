@@ -74,6 +74,17 @@ declare class Font {
     align: number;
     outline: number;
     outlineColor: Color.Value;
+    /**
+     * Shape of the TrueType outline: `0` (default) = 4 diagonal copies, `1` = 8 copies on a circle,
+     * `2` = 16 copies on a circle. Higher values draw a round outline that keeps the counters of small glyphs
+     * open, at the cost of more packets per text.
+     */
+    outlineQuality: 0 | 1 | 2;
+    /**
+     * Vertical stretch of TrueType glyphs relative to `scale` (default `1`, from 0.25 to 4). `1.2` draws glyphs 20% taller
+     * than wide; it also scales the text height and line spacing reported by `getTextSize`.
+     */
+    aspect: number;
     dropshadow: number;
     dropshadowColor: Color.Value;
     /** @deprecated Use `outlineColor`. */

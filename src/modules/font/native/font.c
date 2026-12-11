@@ -18,6 +18,7 @@ static AthenaFont *font_new(void) {
         return NULL;
     font->color = 0x80808080;
     font->scale = 1.0f;
+    font->aspect = 1.0f;
     font->align = ALIGN_LEFT;
     font->id = -1;
     return font;
@@ -121,7 +122,7 @@ int athena_font_get_line_height(AthenaFont *font) {
     if (!font)
         return 0;
     if (font->type == ATHENA_FONT_TYPE_TRUETYPE)
-        return fntGetLineHeight(font->id, font->scale);
+        return fntGetLineHeight(font->id, font->scale, font->aspect);
     return athena_font_calc_dimensions(font->data, font->scale, "A").height;
 }
 
@@ -149,8 +150,8 @@ void athena_font_print(AthenaFont *font, float x, float y, const char *text) {
     } else {
         fntRenderStringPlus(font->id, (int)x, (int)y, (short)font->align, 0, 0,
                             text, font->scale, font->color,
-                            font->outline, font->outline_color,
-                            font->dropshadow, font->dropshadow_color);
+                            font->outline, font->outline_color, font->outline_quality,
+                            font->dropshadow, font->dropshadow_color, font->aspect);
     }
 }
 
@@ -160,7 +161,7 @@ Coords athena_font_get_text_size(AthenaFont *font, const char *text) {
         return size;
 
     if (font->type == ATHENA_FONT_TYPE_TRUETYPE)
-        return fntGetTextSize(font->id, text, font->scale);
+        return fntGetTextSize(font->id, text, font->scale, font->aspect);
 
     return athena_font_calc_dimensions(font->data, font->scale, text);
 }
@@ -254,11 +255,11 @@ void athena_font_render_print(AthenaFontRender *render, float x, float y) {
         athena_font_print(font, x, y, render->text);
         return;
     }
-    if (!fntLayoutMatches(render->layout, font->id, (short)font->align, 0, 0, font->scale) &&
-        !fntLayout(render->layout, font->id, (short)font->align, 0, 0, render->text, font->scale))
+    if (!fntLayoutMatches(render->layout, font->id, (short)font->align, 0, 0, font->scale, font->aspect) &&
+        !fntLayout(render->layout, font->id, (short)font->align, 0, 0, render->text, font->scale, font->aspect))
         return;
     fntLayoutDraw(render->layout, (int)x, (int)y, font->color,
-                  font->outline, font->outline_color,
+                  font->outline, font->outline_color, font->outline_quality,
                   font->dropshadow, font->dropshadow_color);
 }
 
