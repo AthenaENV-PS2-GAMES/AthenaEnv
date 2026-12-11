@@ -170,12 +170,15 @@ declare class Image {
      * Positional sub-rectangle draw without an options object: draws source
      * `(sx, sy, sw, sh)` at `(x, y)` with size `(dw, dh)` (defaults to `sw, sh`).
      * Much faster than `draw(x, y, { ... })` in hot loops on the EE.
+     * Optional `blendMode` (`Screen.BLEND_*`) applies to this call only and the
+     * previous mode is restored; switching modes breaks GS batching, so use sparingly.
      */
     drawRegion(
         x: number, y: number,
         sx: number, sy: number, sw: number, sh: number,
         dw?: number, dh?: number,
-        color?: number, flipX?: boolean, flipY?: boolean, angle?: number
+        color?: number, flipX?: boolean, flipY?: boolean, angle?: number,
+        blendMode?: number
     ): void;
     /**
      * Draws a box of `width` x `height` at `(x, y)` from a source rectangle cut

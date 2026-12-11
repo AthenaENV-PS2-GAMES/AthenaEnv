@@ -107,6 +107,15 @@ declare namespace Screen {
         readonly vramBytes: number;
         /** `Screen.NEAREST` or `Screen.LINEAR` (default `LINEAR`). */
         filter: number;
+        /**
+         * `CT32` only (default `false`; assigning `true` on other formats throws).
+         * When `true`, drawing into the target never modifies its alpha byte
+         * (the GS writes source alpha straight into the RT, which punches holes
+         * behind antialiased text/glyphs). `clear(color)` still writes alpha, so
+         * clear with an opaque alpha (e.g. `Color.new(0,0,0,128)`) first. Leave
+         * `false` for lightmaps that rely on `bakeAlpha()`.
+         */
+        preserveAlpha: boolean;
         /** Clears this render target with an exact packed RGBA color. */
         clear(color?: number): void;
         /**

@@ -74,7 +74,10 @@ struct AthenaRenderTarget {
 	GSSURFACE surface;
 	uint32_t vram_bytes;
 	uint32_t session_id;
+	bool preserve_alpha; /* FBMSK protects the alpha byte while drawing (CT32 only) */
 };
+
+#define RT_ALPHA_MASK 0xFF000000u
 
 static GSSURFACE bake_alpha_clut;
 static uint32_t bake_alpha_clut_session = 0;
@@ -1020,6 +1023,23 @@ void athena_render_target_set_filter(AthenaRenderTarget *rt, uint32_t filter)
 	rt->surface.Filter = (filter == GS_FILTER_LINEAR) ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
 }
 
+bool athena_render_target_set_preserve_alpha(AthenaRenderTarget *rt, bool enable)
+{
+	if (!rt)
+		return false;
+	if (enable && rt->surface.PSM != GS_PSM_CT32)
+		return false; /* only CT32 has a real alpha byte */
+	rt->preserve_alpha = enable;
+	if (active_render_target == rt)
+		athena_graphics_set_render_target(rt); /* re-emit FRAME with the new mask */
+	return true;
+}
+
+bool athena_render_target_get_preserve_alpha(const AthenaRenderTarget *rt)
+{
+	return rt && rt->preserve_alpha;
+}
+
 uint32_t athena_render_target_get_filter(const AthenaRenderTarget *rt)
 {
 	return rt ? rt->surface.Filter : GS_FILTER_NEAREST;
@@ -1337,7 +1357,8 @@ void athena_graphics_set_render_target(AthenaRenderTarget *rt)
 			return;
 		active_render_target = rt;
 		set_register(GS_CACHE_FRAME + gsGlobal->PrimContext,
-			GS_SETREG_FRAME_1(rt->surface.Vram / 8192, rt->surface.TBW, rt->surface.PSM, 0));
+			GS_SETREG_FRAME_1(rt->surface.Vram / 8192, rt->surface.TBW, rt->surface.PSM,
+				rt->preserve_alpha ? RT_ALPHA_MASK : 0));
 		set_register(GS_CACHE_SCISSOR + gsGlobal->PrimContext,
 			GS_SETREG_SCISSOR_1(0, rt->surface.Width - 1, 0, rt->surface.Height - 1));
 		set_register(GS_CACHE_XYOFFSET + gsGlobal->PrimContext,
@@ -1386,9 +1407,18 @@ void athena_graphics_clear_target(Color color)
 	if (!gsGlobal)
 		return;
 	athena_graphics_get_target_size(&width, &height);
+	/* clear() must write alpha even when the target protects it while drawing. */
+	uint64_t saved_frame = get_register(GS_CACHE_FRAME + gsGlobal->PrimContext);
+	bool unmask = active_render_target && active_render_target->preserve_alpha;
+	if (unmask)
+		set_register(GS_CACHE_FRAME + gsGlobal->PrimContext,
+			GS_SETREG_FRAME_1(active_render_target->surface.Vram / 8192,
+				active_render_target->surface.TBW, active_render_target->surface.PSM, 0));
 	owl_page_clear_dims(gsGlobal, width, height, color,
 		get_register(GS_CACHE_TEST + gsGlobal->PrimContext),
 		get_register(GS_CACHE_XYOFFSET + gsGlobal->PrimContext));
+	if (unmask)
+		set_register(GS_CACHE_FRAME + gsGlobal->PrimContext, saved_frame);
 }
 
 float FPSCounter(int interval)

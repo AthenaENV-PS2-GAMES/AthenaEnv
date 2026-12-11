@@ -605,6 +605,7 @@ enum {
     RT_PROP_PSM,
     RT_PROP_VRAM_BYTES,
     RT_PROP_FILTER,
+    RT_PROP_PRESERVE_ALPHA,
 };
 
 static JSValue js_rt_get(JSContext *ctx, JSValueConst this_val, int magic) {
@@ -617,6 +618,7 @@ static JSValue js_rt_get(JSContext *ctx, JSValueConst this_val, int magic) {
         case RT_PROP_PSM: return JS_NewInt32(ctx, athena_render_target_psm(target));
         case RT_PROP_VRAM_BYTES: return JS_NewUint32(ctx, athena_render_target_vram_bytes(target));
         case RT_PROP_FILTER: return JS_NewUint32(ctx, athena_render_target_get_filter(target));
+        case RT_PROP_PRESERVE_ALPHA: return JS_NewBool(ctx, athena_render_target_get_preserve_alpha(target));
         default: return JS_UNDEFINED;
     }
 }
@@ -633,6 +635,14 @@ static JSValue js_rt_set(JSContext *ctx, JSValueConst this_val, JSValueConst val
         athena_render_target_set_filter(target, filter);
         return JS_UNDEFINED;
     }
+    if (magic == RT_PROP_PRESERVE_ALPHA) {
+        int enable = JS_ToBool(ctx, val);
+        if (enable < 0)
+            return JS_EXCEPTION;
+        if (!athena_render_target_set_preserve_alpha(target, enable))
+            return JS_ThrowTypeError(ctx, "RenderTarget.preserveAlpha requires a CT32 target");
+        return JS_UNDEFINED;
+    }
     return JS_UNDEFINED;
 }
 
@@ -647,6 +657,7 @@ static const JSCFunctionListEntry rt_proto[] = {
     JS_CGETSET_MAGIC_DEF("psm", js_rt_get, NULL, RT_PROP_PSM),
     JS_CGETSET_MAGIC_DEF("vramBytes", js_rt_get, NULL, RT_PROP_VRAM_BYTES),
     JS_CGETSET_MAGIC_DEF("filter", js_rt_get, js_rt_set, RT_PROP_FILTER),
+    JS_CGETSET_MAGIC_DEF("preserveAlpha", js_rt_get, js_rt_set, RT_PROP_PRESERVE_ALPHA),
 };
 
 static const JSCFunctionListEntry screen_funcs[] = {

@@ -588,7 +588,7 @@ static JSValue image_draw(JSContext *ctx, JSValueConst this_val, int argc,
 	return JS_UNDEFINED;
 }
 
-/* image.drawRegion(x, y, sx, sy, sw, sh, dw?, dh?, color?, flipX?, flipY?, angle?) */
+/* image.drawRegion(x, y, sx, sy, sw, sh, dw?, dh?, color?, flipX?, flipY?, angle?, blendMode?) */
 static JSValue image_draw_region(JSContext *ctx, JSValueConst this_val,
 	int argc, JSValueConst *argv)
 {
@@ -597,8 +597,10 @@ static JSValue image_draw_region(JSContext *ctx, JSValueConst this_val,
 	float startx, starty, endx, endy;
 	uint32_t color;
 	int flip_x = 0, flip_y = 0;
+	int32_t blend_mode = ATHENA_BLEND_ALPHA;
+	int has_blend = 0;
 
-	if (!image_argc(ctx, argc, 6, 12, "Image.drawRegion"))
+	if (!image_argc(ctx, argc, 6, 13, "Image.drawRegion"))
 		return JS_EXCEPTION;
 	if (!athena_image_is_loaded(image))
 		return JS_ThrowInternalError(ctx, "image is not loaded");
@@ -622,6 +624,14 @@ static JSValue image_draw_region(JSContext *ctx, JSValueConst this_val,
 		flip_y = JS_ToBool(ctx, argv[10]);
 	if (argc >= 12 && !JS_IsUndefined(argv[11]) && JS_ToFloat32(ctx, &angle, argv[11]))
 		return JS_EXCEPTION;
+	if (argc >= 13 && !JS_IsUndefined(argv[12])) {
+		if (JS_ToInt32(ctx, &blend_mode, argv[12]))
+			return JS_EXCEPTION;
+		if (blend_mode < ATHENA_BLEND_ALPHA || blend_mode > ATHENA_BLEND_REPLACE)
+			return JS_ThrowRangeError(ctx,
+				"Image.drawRegion blendMode must be a Screen.BLEND_* constant");
+		has_blend = 1;
+	}
 
 	if (!image_float_valid(x, 0) || !image_float_valid(y, 0))
 		return JS_ThrowRangeError(ctx, "Image.drawRegion coordinates must be finite");
@@ -649,7 +659,17 @@ static JSValue image_draw_region(JSContext *ctx, JSValueConst this_val,
 		starty = endy;
 		endy = t;
 	}
-	athena_image_draw(image, x, y, dw, dh, startx, starty, endx, endy, angle, color);
+	{
+		AthenaBlendMode prev_blend = ATHENA_BLEND_ALPHA;
+		if (has_blend) {
+			prev_blend = athena_graphics_get_blend_mode();
+			if ((AthenaBlendMode)blend_mode != prev_blend)
+				athena_graphics_set_blend_mode((AthenaBlendMode)blend_mode);
+		}
+		athena_image_draw(image, x, y, dw, dh, startx, starty, endx, endy, angle, color);
+		if (has_blend && (AthenaBlendMode)blend_mode != prev_blend)
+			athena_graphics_set_blend_mode(prev_blend);
+	}
 	return JS_UNDEFINED;
 }
 

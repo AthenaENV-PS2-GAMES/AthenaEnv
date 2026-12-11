@@ -375,6 +375,10 @@ int athena_render_target_psm(const AthenaRenderTarget *rt);
 uint32_t athena_render_target_vram_bytes(const AthenaRenderTarget *rt);
 void athena_render_target_set_filter(AthenaRenderTarget *rt, uint32_t filter);
 uint32_t athena_render_target_get_filter(const AthenaRenderTarget *rt);
+/* CT32 only: when enabled, drawing leaves the RT alpha byte untouched (FBMSK);
+ * clear() still writes it. Returns false for non-CT32 targets. */
+bool athena_render_target_set_preserve_alpha(AthenaRenderTarget *rt, bool enable);
+bool athena_render_target_get_preserve_alpha(const AthenaRenderTarget *rt);
 
 /*
  * Copies the accumulated Red channel (0..255) of a CT32 render target into its
