@@ -2,6 +2,7 @@
 #include <string.h>
 #include <math.h>
 
+#include <athena/graphics/view.h>
 #include <athena/spritebatch.h>
 
 typedef struct {
@@ -122,6 +123,15 @@ static void tint(const int *rgb, int alpha, uint32_t *color)
 		*color = athena_sb_color(128, 128, 128, a);
 }
 
+static inline bool atlas_cull_screen(const AthenaSbAtlas *atlas,
+	float x0, float y0, float x1, float y1)
+{
+	if (athena_view_kind() != ATHENA_VIEW_IDENTITY || athena_sb_capturing() ||
+			atlas->screen_w <= 0.0f || atlas->screen_h <= 0.0f)
+		return false;
+	return x0 >= atlas->screen_w || y0 >= atlas->screen_h || x1 <= 0.0f || y1 <= 0.0f;
+}
+
 void athena_sb_atlas_draw(const AthenaSbAtlas *atlas, AthenaImage *image, int id,
 	float nx, float ny, float mul, float alpha, const int *rgb, bool flip)
 {
@@ -135,8 +145,7 @@ void athena_sb_atlas_draw(const AthenaSbAtlas *atlas, AthenaImage *image, int id
 	float y = cy + (s->oy - s->sh / 2.0f) * ds * mul;
 	uint32_t color;
 
-	if (x >= atlas->screen_w || y >= atlas->screen_h || x + w <= 0.0f || y + h <= 0.0f ||
-			alpha <= 0.0f)
+	if (alpha <= 0.0f || atlas_cull_screen(atlas, x, y, x + w, y + h))
 		return;
 	tint(rgb, (int)sb_round(128.0f * alpha), &color);
 	athena_sb_sprite(image, x, y, w, h, flip ? s->u2 : s->u1, s->v1, flip ? s->u1 : s->u2, s->v2, color);
@@ -153,8 +162,7 @@ void athena_sb_atlas_draw_rect(const AthenaSbAtlas *atlas, AthenaImage *image, i
 	float y1 = sb_round(ny * atlas->ratio + (s->oy + s->h) * sy);
 	uint32_t color;
 
-	if (x1 <= x0 || y1 <= y0 || x0 >= atlas->screen_w || y0 >= atlas->screen_h ||
-			x1 <= 0.0f || y1 <= 0.0f || alpha <= 0.0f)
+	if (x1 <= x0 || y1 <= y0 || alpha <= 0.0f || atlas_cull_screen(atlas, x0, y0, x1, y1))
 		return;
 	tint(rgb, (int)sb_round(128.0f * alpha), &color);
 	athena_sb_sprite(image, x0, y0, x1 - x0, y1 - y0, s->u1, s->v1, s->u2, s->v2, color);
@@ -172,8 +180,7 @@ void athena_sb_atlas_draw_nine(const AthenaSbAtlas *atlas, AthenaImage *image, i
 	float xs[4], ys[4], us[4], vs[4];
 	uint32_t color;
 
-	if (w <= 0.0f || h <= 0.0f || x0 >= atlas->screen_w || y0 >= atlas->screen_h ||
-			x1 <= 0.0f || y1 <= 0.0f || alpha <= 0.0f)
+	if (w <= 0.0f || h <= 0.0f || alpha <= 0.0f || atlas_cull_screen(atlas, x0, y0, x1, y1))
 		return;
 	if (mx * 2.0f > w) mx = w / 2.0f;
 	if (my * 2.0f > h) my = h / 2.0f;

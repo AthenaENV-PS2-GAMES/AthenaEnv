@@ -2,6 +2,7 @@
 #include <string.h>
 #include <math.h>
 
+#include <athena/graphics/view.h>
 #include <athena/spritebatch.h>
 
 #define FONT_CACHE_MAX 400
@@ -224,22 +225,29 @@ float athena_sb_font_height(const AthenaSbFont *font, const char *text)
 void athena_sb_font_draw(AthenaSbFont *font, AthenaImage *image, const char *text,
 	float nx, float ny, const int *rgb, float alpha)
 {
-	CacheEntry *e = layout(font, text);
+	CacheEntry *e;
 	const int *c = rgb ? rgb : font->color;
 	uint32_t color;
+	bool cull_screen;
 
+	if (alpha <= 0.0f)
+		return;
+	e = layout(font, text);
 	if (!e)
 		return;
+	cull_screen = (athena_view_kind() == ATHENA_VIEW_IDENTITY) &&
+		!athena_sb_capturing() && font->screen_w > 0.0f && font->screen_h > 0.0f;
 	color = athena_sb_color((c[0] + 1) >> 1, (c[1] + 1) >> 1, (c[2] + 1) >> 1,
 		(int)sb_round(128.0f * alpha));
 	for (int i = 0; i < e->nquads; i++) {
 		const float *q = e->quads + i * 8;
 		float sx = sb_round((nx + q[0]) * font->ratio), sy = sb_round((ny + q[1]) * font->ratio);
+		float sw = q[2] * font->ratio, sh = q[3] * font->ratio;
 
-		if (sx >= font->screen_w || sy >= font->screen_h || sx + q[2] < 0.0f)
+		if (cull_screen && (sx >= font->screen_w || sy >= font->screen_h ||
+				sx + sw <= 0.0f || sy + sh <= 0.0f))
 			continue;
-		athena_sb_sprite(image, sx, sy, q[2] * font->ratio, q[3] * font->ratio,
-			q[4], q[5], q[6], q[7], color);
+		athena_sb_sprite(image, sx, sy, sw, sh, q[4], q[5], q[6], q[7], color);
 	}
 }
 

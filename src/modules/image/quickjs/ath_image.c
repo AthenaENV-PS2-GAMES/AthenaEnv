@@ -588,6 +588,71 @@ static JSValue image_draw(JSContext *ctx, JSValueConst this_val, int argc,
 	return JS_UNDEFINED;
 }
 
+/* image.drawRegion(x, y, sx, sy, sw, sh, dw?, dh?, color?, flipX?, flipY?, angle?) */
+static JSValue image_draw_region(JSContext *ctx, JSValueConst this_val,
+	int argc, JSValueConst *argv)
+{
+	AthenaImage *image = image_this(ctx, this_val);
+	float x, y, sx, sy, sw, sh, dw, dh, angle = 0.0f;
+	float startx, starty, endx, endy;
+	uint32_t color;
+	int flip_x = 0, flip_y = 0;
+
+	if (!image_argc(ctx, argc, 6, 12, "Image.drawRegion"))
+		return JS_EXCEPTION;
+	if (!athena_image_is_loaded(image))
+		return JS_ThrowInternalError(ctx, "image is not loaded");
+	if (JS_ToFloat32(ctx, &x, argv[0]) || JS_ToFloat32(ctx, &y, argv[1]) ||
+		JS_ToFloat32(ctx, &sx, argv[2]) || JS_ToFloat32(ctx, &sy, argv[3]) ||
+		JS_ToFloat32(ctx, &sw, argv[4]) || JS_ToFloat32(ctx, &sh, argv[5]))
+		return JS_EXCEPTION;
+
+	dw = sw;
+	dh = sh;
+	color = image->color;
+	if (argc >= 7 && !JS_IsUndefined(argv[6]) && JS_ToFloat32(ctx, &dw, argv[6]))
+		return JS_EXCEPTION;
+	if (argc >= 8 && !JS_IsUndefined(argv[7]) && JS_ToFloat32(ctx, &dh, argv[7]))
+		return JS_EXCEPTION;
+	if (argc >= 9 && !JS_IsUndefined(argv[8]) && JS_ToUint32(ctx, &color, argv[8]))
+		return JS_EXCEPTION;
+	if (argc >= 10 && !JS_IsUndefined(argv[9]))
+		flip_x = JS_ToBool(ctx, argv[9]);
+	if (argc >= 11 && !JS_IsUndefined(argv[10]))
+		flip_y = JS_ToBool(ctx, argv[10]);
+	if (argc >= 12 && !JS_IsUndefined(argv[11]) && JS_ToFloat32(ctx, &angle, argv[11]))
+		return JS_EXCEPTION;
+
+	if (!image_float_valid(x, 0) || !image_float_valid(y, 0))
+		return JS_ThrowRangeError(ctx, "Image.drawRegion coordinates must be finite");
+	if (!image_float_valid(sx, 1) || !image_float_valid(sy, 1) ||
+		!image_float_valid(sw, 1) || !image_float_valid(sh, 1) ||
+		!image_float_valid(dw, 1) || !image_float_valid(dh, 1) ||
+		!image_float_valid(angle, 0))
+		return JS_ThrowRangeError(ctx,
+			"Image.drawRegion dimensions must be finite and non-negative");
+
+	startx = sx;
+	starty = sy;
+	endx = sx + sw;
+	endy = sy + sh;
+	if (endx > image->surface->Width || endy > image->surface->Height)
+		return JS_ThrowRangeError(ctx, "Image.drawRegion source rectangle is outside the image");
+
+	if (flip_x) {
+		float t = startx;
+		startx = endx;
+		endx = t;
+	}
+	if (flip_y) {
+		float t = starty;
+		starty = endy;
+		endy = t;
+	}
+	athena_image_draw(image, x, y, dw, dh, startx, starty, endx, endy, angle, color);
+	return JS_UNDEFINED;
+}
+
 /* image.drawNinePatch(x, y, width, height, options?) */
 static JSValue image_draw_nine_patch(JSContext *ctx, JSValueConst this_val,
 	int argc, JSValueConst *argv)
@@ -1138,6 +1203,7 @@ static JSValue image_begin_update(JSContext *, JSValueConst, int, JSValueConst *
 
 static const JSCFunctionListEntry image_proto_funcs[] = {
 	JS_CFUNC_DEF("draw", 2, image_draw),
+	JS_CFUNC_DEF("drawRegion", 6, image_draw_region),
 	JS_CFUNC_DEF("drawList", 2, image_draw_list),
 	JS_CFUNC_DEF("drawQuads", 2, image_draw_quads),
 	JS_CFUNC_DEF("drawNinePatch", 4, image_draw_nine_patch),

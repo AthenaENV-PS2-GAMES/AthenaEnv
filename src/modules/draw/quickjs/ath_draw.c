@@ -210,8 +210,9 @@ static JSValue draw_circle_js(JSContext *ctx, JSValueConst this_val, int argc,
     float x, y, radius;
     Color color;
     int filled = 1;
-    if (argc != 4 && argc != 5) {
-        JS_ThrowTypeError(ctx, "Draw.circle expects between 4 and 5 arguments");
+    int32_t segments = 0;
+    if (argc < 4 || argc > 6) {
+        JS_ThrowTypeError(ctx, "Draw.circle expects between 4 and 6 arguments");
         return JS_EXCEPTION;
     }
     if (!draw_ready(ctx) ||
@@ -222,12 +223,18 @@ static JSValue draw_circle_js(JSContext *ctx, JSValueConst this_val, int argc,
         return JS_EXCEPTION;
     if (radius <= 0.0f)
         return JS_ThrowRangeError(ctx, "Draw.circle radius must be positive");
-    if (argc == 5) {
+    if (argc >= 5 && !JS_IsUndefined(argv[4])) {
         if (!JS_IsBool(argv[4]))
             return JS_ThrowTypeError(ctx, "Draw.circle filled must be boolean");
         filled = JS_ToBool(ctx, argv[4]);
     }
-    draw_circle(x, y, radius, color, (u8)filled);
+    if (argc == 6 && !JS_IsUndefined(argv[5])) {
+        if (JS_ToInt32(ctx, &segments, argv[5]))
+            return JS_EXCEPTION;
+        if (segments < 3 || segments > 64)
+            return JS_ThrowRangeError(ctx, "Draw.circle segments must be between 3 and 64");
+    }
+    draw_circle_ex(x, y, radius, color, (u8)filled, (u8)segments);
     return JS_UNDEFINED;
 }
 

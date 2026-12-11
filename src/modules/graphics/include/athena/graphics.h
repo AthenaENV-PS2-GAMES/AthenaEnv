@@ -693,6 +693,7 @@ void draw_sprite(float x, float y, int width, int height, Color color);
  */
 void draw_rect_f(float x, float y, float width, float height, Color color);
 void draw_circle(float x, float y, float radius, u64 color, u8 filled);
+void draw_circle_ex(float x, float y, float radius, u64 color, u8 filled, u8 segments);
 void draw_triangle(float x, float y, float x2, float y2, float x3, float y3, Color color);
 void draw_triangle_gouraud(float x, float y, float x2, float y2, float x3, float y3, Color color, Color color2, Color color3);
 void draw_quad(float x, float y, float x2, float y2, float x3, float y3, float x4, float y4, Color color);

@@ -719,24 +719,27 @@ static JSValue font_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSVa
 	uint32_t n = 0, count = 0;
 	JSValue glyphsObj = JS_UNDEFINED, proto, object = JS_EXCEPTION, defv;
 	FontObj *f = NULL;
-	float sw, sh, ratio, spacing, line, offset;
-	int color[3], shadow[3];
-	const int white[3] = { 34, 17, 34 }, sh_def[3] = { 206, 156, 95 };
+	float sw, sh, ratio, spacing, line, offset = 2.0f;
+	int color[3] = { 255, 255, 255 }, shadow[3] = { 0, 0, 0 };
+	const int white[3] = { 255, 255, 255 }, sh_def[3] = { 0, 0, 0 };
 	AthenaImage *image;
 	const char *def;
 	uint32_t def_cp = '*';
 
-	if (argc < 6)
-		return JS_ThrowTypeError(ctx, "new BitmapFont(image, info, screenWidth, screenHeight, ratio, text)");
+	if (argc < 5)
+		return JS_ThrowTypeError(ctx, "new BitmapFont(image, info, screenWidth, screenHeight, ratio, text?)");
 	image = athena_image_from_value(ctx, argv[0]);
 	if (!image || JS_ToFloat32(ctx, &sw, argv[2]) || JS_ToFloat32(ctx, &sh, argv[3]) ||
 			JS_ToFloat32(ctx, &ratio, argv[4]) ||
 			get_named(ctx, argv[1], "spacing", &spacing, 0) ||
-			get_named(ctx, argv[1], "line_spacing", &line, 0) ||
-			get_named(ctx, argv[5], "shadowOffset", &offset, 2) ||
-			arg_rgb3(ctx, argv[5], "color", color, white) ||
-			arg_rgb3(ctx, argv[5], "shadow", shadow, sh_def))
+			get_named(ctx, argv[1], "line_spacing", &line, 0))
 		return JS_EXCEPTION;
+	if (argc >= 6 && !JS_IsUndefined(argv[5]) && !JS_IsNull(argv[5])) {
+		if (get_named(ctx, argv[5], "shadowOffset", &offset, 2) ||
+				arg_rgb3(ctx, argv[5], "color", color, white) ||
+				arg_rgb3(ctx, argv[5], "shadow", shadow, sh_def))
+			return JS_EXCEPTION;
+	}
 	glyphsObj = JS_GetPropertyStr(ctx, argv[1], "glyphs");
 	if (!JS_IsObject(glyphsObj)) {
 		JS_ThrowTypeError(ctx, "BitmapFont info needs a glyphs object");

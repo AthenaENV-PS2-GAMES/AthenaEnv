@@ -1256,101 +1256,70 @@ void draw_quad_gouraud(float x, float y, float x2, float y2, float x3, float y3,
 	draw_triangle_gouraud(x, y, x3, y3, x4, y4, color, color3, color4);
 }
 
-static void draw_circle_view(float x, float y, float radius, u64 color, u8 filled);
+#define ATHENA_CIRCLE_LUT_SIZE 32
+#define ATHENA_CIRCLE_MAX_SEGMENTS 64
 
-void draw_circle(float x, float y, float radius, u64 color, u8 filled)
+static const float circle_lut_cos[ATHENA_CIRCLE_LUT_SIZE] = {
+	 1.00000000f,  0.98078528f,  0.92387953f,  0.83146961f,
+	 0.70710678f,  0.55557023f,  0.38268343f,  0.19509032f,
+	 0.00000000f, -0.19509032f, -0.38268343f, -0.55557023f,
+	-0.70710678f, -0.83146961f, -0.92387953f, -0.98078528f,
+	-1.00000000f, -0.98078528f, -0.92387953f, -0.83146961f,
+	-0.70710678f, -0.55557023f, -0.38268343f, -0.19509032f,
+	 0.00000000f,  0.19509032f,  0.38268343f,  0.55557023f,
+	 0.70710678f,  0.83146961f,  0.92387953f,  0.98078528f,
+};
+
+static const float circle_lut_sin[ATHENA_CIRCLE_LUT_SIZE] = {
+	 0.00000000f,  0.19509032f,  0.38268343f,  0.55557023f,
+	 0.70710678f,  0.83146961f,  0.92387953f,  0.98078528f,
+	 1.00000000f,  0.98078528f,  0.92387953f,  0.83146961f,
+	 0.70710678f,  0.55557023f,  0.38268343f,  0.19509032f,
+	 0.00000000f, -0.19509032f, -0.38268343f, -0.55557023f,
+	-0.70710678f, -0.83146961f, -0.92387953f, -0.98078528f,
+	-1.00000000f, -0.98078528f, -0.92387953f, -0.83146961f,
+	-0.70710678f, -0.55557023f, -0.38268343f, -0.19509032f,
+};
+
+static int circle_resolve_segments(float effective_radius, u8 segments)
 {
-	if (view_active()) {
-		draw_circle_view(x, y, radius, color, filled);
-		return;
+	if (segments > 0) {
+		if (segments < 3)
+			return 3;
+		if (segments > ATHENA_CIRCLE_MAX_SEGMENTS)
+			return ATHENA_CIRCLE_MAX_SEGMENTS;
+		return (int)segments;
 	}
-
-	int fill_factor = (18 + (int)(!filled));
-	owl_packet *packet = owl_query_packet(CHANNEL_VIF1, (6 + fill_factor));
-
-	owl_add_cnt_tag_fill(packet, (5 + fill_factor)); 
-	owl_add_direct(packet, 4 + fill_factor);
-	
-	owl_add_tag(packet, GIF_AD, GIFTAG(2, 1, 0, 0, 0, 1));
-
-	owl_add_tag(packet, GS_PRIM, VU_GS_PRIM(filled? GS_PRIM_PRIM_TRIFAN : GS_PRIM_PRIM_LINESTRIP, 0, 0, 
-		gsGlobal->PrimFogEnable, gsGlobal->PrimAlphaEnable, gsGlobal->PrimAAEnable, 1, gsGlobal->PrimContext, 0));
-
-	owl_add_tag(packet, GS_RGBAQ, color);
-
-	owl_add_tag(packet, 
-					   ((uint64_t)(GS_XYZ2) << 0), 
-					   	VU_GS_GIFTAG((36 + (int)(!filled)), 
-							1, NO_CUSTOM_DATA, 0, 
-							0,
-    						1, 1)
-						);
-
-	for (int a = 0; a < 36; a++) {
-		float angle = (float)a * (2.0f * (float)M_PI / 36.0f);
-		owl_add_xy(packet, draw_coord(athena_cosf(angle) * radius + x),
-			draw_coord(athena_sinf(angle) * radius + y));
-	}
-
-	if (!filled) { // using 2x to round it to 38
-		owl_add_xy_2x(packet, 
-			radius + x, 
-			y, 
-			0, 
-			0
-		);
-	}
+	if (effective_radius <= 8.0f)
+		return 8;
+	if (effective_radius <= 24.0f)
+		return 16;
+	return ATHENA_CIRCLE_LUT_SIZE;
 }
 
-/*
- * draw_circle() under a view: the 36 vertices are placed in world space and
- * each goes through the view, so a zoom on one axis gives an ellipse.
- */
-static void draw_circle_view(float x, float y, float radius, u64 color, u8 filled)
+static void draw_circle_submit(const int *xs, const int *ys, int vertex_count,
+	u64 color, u8 filled)
 {
-	int vertex_count = 36 + (int)(!filled);
-	int xs[37], ys[37];
-	float box[4];
-	AthenaRect2D bounds = { x - fabsf(radius), y - fabsf(radius),
-		x + fabsf(radius), y + fabsf(radius) };
-	AthenaRect2D screen;
+	int qwc = (vertex_count + 1) / 2;
+	owl_packet *packet = owl_query_packet(CHANNEL_VIF1, 6 + qwc);
 
-	athena_affine_bounds(&athena_view_matrix, &bounds, &screen);
-	box[0] = screen.x0; box[1] = screen.y0; box[2] = screen.x1; box[3] = screen.y1;
-	if (!athena_view_screen_box_visible(box[0], box[1], box[2], box[3])) {
-		athena_view_count_culled(1);
-		return;
-	}
-
-	for (int a = 0; a < 36; a++) {
-		float angle = (float)a * (2.0f * (float)M_PI / 36.0f);
-		view_point(athena_cosf(angle) * radius + x,
-			athena_sinf(angle) * radius + y, &xs[a], &ys[a]);
-	}
-	/* An outline closes on its first vertex. */
-	xs[36] = xs[0];
-	ys[36] = ys[0];
-
-	owl_packet *packet = owl_query_packet(CHANNEL_VIF1, 5 + (vertex_count + 1) / 2 + 1);
-
-	owl_add_cnt_tag_fill(packet, 5 + (vertex_count + 1) / 2);
-	owl_add_direct(packet, 4 + (vertex_count + 1) / 2);
+	owl_add_cnt_tag_fill(packet, 5 + qwc);
+	owl_add_direct(packet, 4 + qwc);
 
 	owl_add_tag(packet, GIF_AD, GIFTAG(2, 1, 0, 0, 0, 1));
 
-	owl_add_tag(packet, GS_PRIM, VU_GS_PRIM(filled? GS_PRIM_PRIM_TRIFAN : GS_PRIM_PRIM_LINESTRIP, 0, 0,
+	owl_add_tag(packet, GS_PRIM, VU_GS_PRIM(filled ? GS_PRIM_PRIM_TRIFAN : GS_PRIM_PRIM_LINESTRIP, 0, 0,
 		gsGlobal->PrimFogEnable, gsGlobal->PrimAlphaEnable, gsGlobal->PrimAAEnable, 1, gsGlobal->PrimContext, 0));
 
 	owl_add_tag(packet, GS_RGBAQ, color);
 
 	/* REGLIST of XYZ2: two vertices per quadword, the last one padded. */
 	owl_add_tag(packet,
-					   ((uint64_t)(GS_XYZ2) << 0),
-					   	VU_GS_GIFTAG(vertex_count,
-							1, NO_CUSTOM_DATA, 0,
-							0,
-    						1, 1)
-						);
+		((uint64_t)(GS_XYZ2) << 0),
+		VU_GS_GIFTAG(vertex_count,
+			1, NO_CUSTOM_DATA, 0,
+			0,
+			1, 1));
 
 	for (int i = 0; i < vertex_count; i += 2) {
 		if (i + 1 < vertex_count)
@@ -1358,4 +1327,101 @@ static void draw_circle_view(float x, float y, float radius, u64 color, u8 fille
 		else
 			owl_add_xy_2x(packet, xs[i], ys[i], 0, 0);
 	}
+}
+
+static void draw_circle_view_ex(float x, float y, float radius, u64 color,
+	u8 filled, u8 segments);
+
+void draw_circle_ex(float x, float y, float radius, u64 color, u8 filled,
+	u8 segments)
+{
+	if (view_active()) {
+		draw_circle_view_ex(x, y, radius, color, filled, segments);
+		return;
+	}
+
+	int segs = circle_resolve_segments(fabsf(radius), segments);
+	int vertex_count = segs + (int)(!filled);
+	int xs[ATHENA_CIRCLE_MAX_SEGMENTS + 1];
+	int ys[ATHENA_CIRCLE_MAX_SEGMENTS + 1];
+
+	if ((ATHENA_CIRCLE_LUT_SIZE % segs) == 0) {
+		int stride = ATHENA_CIRCLE_LUT_SIZE / segs;
+		for (int a = 0; a < segs; a++) {
+			int idx = a * stride;
+			xs[a] = draw_coord(circle_lut_cos[idx] * radius + x);
+			ys[a] = draw_coord(circle_lut_sin[idx] * radius + y);
+		}
+	} else {
+		float step = (2.0f * (float)M_PI) / (float)segs;
+		float dc = athena_cosf(step);
+		float ds = athena_sinf(step);
+		float cx = 1.0f, sy = 0.0f;
+		for (int a = 0; a < segs; a++) {
+			xs[a] = draw_coord(cx * radius + x);
+			ys[a] = draw_coord(sy * radius + y);
+			float nx = cx * dc - sy * ds;
+			sy = cx * ds + sy * dc;
+			cx = nx;
+		}
+	}
+	if (!filled) {
+		xs[segs] = xs[0];
+		ys[segs] = ys[0];
+	}
+	draw_circle_submit(xs, ys, vertex_count, color, filled);
+}
+
+void draw_circle(float x, float y, float radius, u64 color, u8 filled)
+{
+	draw_circle_ex(x, y, radius, color, filled, 0);
+}
+
+/*
+ * draw_circle_ex() under a view: vertices are placed in world space and
+ * each goes through the view, so a zoom on one axis gives an ellipse.
+ */
+static void draw_circle_view_ex(float x, float y, float radius, u64 color,
+	u8 filled, u8 segments)
+{
+	int xs[ATHENA_CIRCLE_MAX_SEGMENTS + 1];
+	int ys[ATHENA_CIRCLE_MAX_SEGMENTS + 1];
+	float abs_r = fabsf(radius);
+	AthenaRect2D bounds = { x - abs_r, y - abs_r, x + abs_r, y + abs_r };
+	AthenaRect2D screen;
+
+	athena_affine_bounds(&athena_view_matrix, &bounds, &screen);
+	if (!athena_view_screen_box_visible(screen.x0, screen.y0, screen.x1, screen.y1)) {
+		athena_view_count_culled(1);
+		return;
+	}
+
+	int segs = circle_resolve_segments(abs_r * athena_view_scale(), segments);
+	int vertex_count = segs + (int)(!filled);
+
+	if ((ATHENA_CIRCLE_LUT_SIZE % segs) == 0) {
+		int stride = ATHENA_CIRCLE_LUT_SIZE / segs;
+		for (int a = 0; a < segs; a++) {
+			int idx = a * stride;
+			view_point(circle_lut_cos[idx] * radius + x,
+				circle_lut_sin[idx] * radius + y, &xs[a], &ys[a]);
+		}
+	} else {
+		float step = (2.0f * (float)M_PI) / (float)segs;
+		float dc = athena_cosf(step);
+		float ds = athena_sinf(step);
+		float cx = 1.0f, sy = 0.0f;
+		for (int a = 0; a < segs; a++) {
+			view_point(cx * radius + x, sy * radius + y, &xs[a], &ys[a]);
+			float nx = cx * dc - sy * ds;
+			sy = cx * ds + sy * dc;
+			cx = nx;
+		}
+	}
+	/* An outline closes on its first vertex. */
+	if (!filled) {
+		xs[segs] = xs[0];
+		ys[segs] = ys[0];
+	}
+	draw_circle_submit(xs, ys, vertex_count, color, filled);
 }

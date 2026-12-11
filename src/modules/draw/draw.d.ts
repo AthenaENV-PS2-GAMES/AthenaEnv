@@ -45,7 +45,10 @@ declare namespace Draw {
     function rect(x: number, y: number, width: number, height: number,
         color: Color.Value): void;
 
-    /** Draws a circle outline or filled circle. */
+    /**
+     * Draws a circle outline or filled circle.
+     * `segments` (3..64) overrides the automatic segment count (8/16/32 based on screen radius).
+     */
     function circle(x: number, y: number, radius: number,
-        color: Color.Value, filled?: boolean): void;
+        color: Color.Value, filled?: boolean, segments?: number): void;
 }

@@ -40,6 +40,7 @@ static LoopState loop_state = {
     .target = JS_UNDEFINED,
     .update = JS_UNDEFINED,
     .draw = JS_UNDEFINED,
+    .vsync_interval = 1,
     .time_scale = 1.0f,
 };
 
@@ -510,6 +511,32 @@ static JSValue loop_get_time_scale(JSContext *ctx, JSValueConst this_val,
     return JS_NewFloat64(ctx, loop_state.time_scale);
 }
 
+static JSValue loop_set_vsync_interval(JSContext *ctx, JSValueConst this_val,
+    int argc, JSValueConst *argv) {
+    double interval;
+
+    if (!loop_argc(ctx, argc, 1, 1, "Loop.setVsyncInterval"))
+        return JS_EXCEPTION;
+    if (!JS_IsNumber(argv[0]))
+        return JS_ThrowTypeError(ctx, "Loop.setVsyncInterval interval must be a number");
+    if (JS_ToFloat64(ctx, &interval, argv[0]))
+        return JS_EXCEPTION;
+    if (!(interval >= 1.0 && interval <= LOOP_MAX_VSYNC_INTERVAL) ||
+        interval != floor(interval))
+        return JS_ThrowRangeError(ctx,
+            "Loop.setVsyncInterval interval must be an integer between 1 and %d",
+            LOOP_MAX_VSYNC_INTERVAL);
+    loop_state.vsync_interval = (uint32_t)interval;
+    return JS_UNDEFINED;
+}
+
+static JSValue loop_get_vsync_interval(JSContext *ctx, JSValueConst this_val,
+    int argc, JSValueConst *argv) {
+    if (!loop_argc(ctx, argc, 0, 0, "Loop.getVsyncInterval"))
+        return JS_EXCEPTION;
+    return JS_NewUint32(ctx, loop_state.vsync_interval);
+}
+
 static JSValue loop_get_delta_time(JSContext *ctx, JSValueConst this_val,
     int argc, JSValueConst *argv) {
     if (!loop_argc(ctx, argc, 0, 0, "Loop.getDeltaTime"))
@@ -757,6 +784,8 @@ static const JSCFunctionListEntry loop_funcs[] = {
     JS_CFUNC_DEF("isRunning", 0, loop_is_running),
     JS_CFUNC_DEF("setTimeScale", 1, loop_set_time_scale),
     JS_CFUNC_DEF("getTimeScale", 0, loop_get_time_scale),
+    JS_CFUNC_DEF("setVsyncInterval", 1, loop_set_vsync_interval),
+    JS_CFUNC_DEF("getVsyncInterval", 0, loop_get_vsync_interval),
     JS_CFUNC_DEF("getDeltaTime", 0, loop_get_delta_time),
     JS_CFUNC_DEF("getElapsedTime", 0, loop_get_elapsed_time),
     JS_CFUNC_DEF("getRealElapsedTime", 0, loop_get_real_elapsed_time),
@@ -785,5 +814,6 @@ void athena_loop_cleanup(JSContext *ctx) {
     if (loop_state.ctx)
         loop_release(ctx);
     loop_state.time_scale = 1.0f;
+    loop_state.vsync_interval = 1;
     athena_loop_clock_reset(&loop_state.clock, ATHENA_LOOP_DEFAULT_MAX_DELTA);
 }

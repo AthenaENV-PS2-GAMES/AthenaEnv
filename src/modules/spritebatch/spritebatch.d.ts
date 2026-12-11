@@ -14,8 +14,6 @@
  * draw. Sprites outside the 2D camera's viewport are culled like in
  * `Image.drawList`.
  *
- * Not in the default build: `node tools/modules.js configure --modules=spritebatch,...`
- *
  * Example:
  * ```js
  * const atlas = new SpriteBatch.Atlas(image, info, 640, 448, 0.5);
@@ -72,8 +70,13 @@ declare namespace SpriteBatch {
 
     /**
      * Named sprites of a texture atlas. Positions are in the original UI's pixels ("native"): `ratio` converts to
-     * screen pixels. `info.sprites[name]` = `{ uv: [u1, v1, u2, v2], w, h, offset: [x, y], source_size: [w, h],
-     * draw_scale, native_scale? }` where w/h are the trimmed size and offset where it sits in the original.
+     * screen pixels (use `ratio = 1` for 1:1 screen/world units). `info.sprites[name]` = `{ uv: [u1, v1, u2, v2], w, h,
+     * offset: [x, y], source_size: [w, h], draw_scale, native_scale? }` where w/h are the trimmed size and offset
+     * where it sits in the original.
+     *
+     * Screen-bounds culling against `(screenWidth, screenHeight)` runs only in identity view (pass `0, 0` to disable);
+     * under a `Camera2D` or during `SpriteBatch.capture()`, culling is handled against the active camera viewport on flush.
+     * `rgb` tints use 0..255 (converted internally to the GS 0..128 neutral range).
      */
     class Atlas {
         constructor(image: Image, info: { sprites: Record<string, object> }, screenWidth: number, screenHeight: number, ratio: number);
@@ -94,12 +97,16 @@ declare namespace SpriteBatch {
     /**
      * A bitmap font in the metrics of XNA's SpriteFont. `info.glyphs[char] = [x, y, w, h, cropX, cropY, left, advance, right]`
      * (texture rectangle, drawing offset and the three kerning values), `info.default` the fallback character,
-     * `info.spacing` and `info.line_spacing`. `text` gives the default color, the shadow color and its offset.
+     * `info.spacing` and `info.line_spacing`.
+     *
+     * Coordinates passed to `draw*()` are in native pixels multiplied by `ratio` (use `ratio = 1` for 1:1 screen pixels).
+     * `text` is optional and sets the default `color` (0..255, defaults to `[255, 255, 255]` = GS neutral),
+     * `shadow` (defaults to `[0, 0, 0]`) and `shadowOffset` (defaults to `2`).
      * Layouts are cached per string, so drawing the same text again only places the glyphs.
      */
     class BitmapFont {
         constructor(image: Image, info: object, screenWidth: number, screenHeight: number, ratio: number,
-            text: { color?: RGB; shadow?: RGB; shadowOffset?: number });
+            text?: { color?: RGB; shadow?: RGB; shadowOffset?: number });
         readonly image: Image;
         /** Width of the widest line, native pixels. */
         measure(text: string): number;

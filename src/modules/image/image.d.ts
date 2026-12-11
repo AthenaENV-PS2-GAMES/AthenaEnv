@@ -160,8 +160,23 @@ declare class Image {
     status(): "queued" | "loading" | "decoded" | "upload_pending" | "ready" | "failed" | "cancelled";
     /** Returns structured load diagnostics, or undefined when no load failed. */
     error(): ImageLoadError | undefined;
-    /** Queues a textured sprite at `(x, y)` for the current frame. */
+    /**
+     * Queues a textured sprite at `(x, y)` for the current frame.
+     * On the EE, reuse the `options` object across calls (or use `drawRegion()`)
+     * to avoid allocating a fresh object literal on every draw.
+     */
     draw(x: number, y: number, options?: ImageDrawOptions): void;
+    /**
+     * Positional sub-rectangle draw without an options object: draws source
+     * `(sx, sy, sw, sh)` at `(x, y)` with size `(dw, dh)` (defaults to `sw, sh`).
+     * Much faster than `draw(x, y, { ... })` in hot loops on the EE.
+     */
+    drawRegion(
+        x: number, y: number,
+        sx: number, sy: number, sw: number, sh: number,
+        dw?: number, dh?: number,
+        color?: number, flipX?: boolean, flipY?: boolean, angle?: number
+    ): void;
     /**
      * Draws a box of `width` x `height` at `(x, y)` from a source rectangle cut
      * in 3x3 by margins: corners keep their size (times `scale`), edges and

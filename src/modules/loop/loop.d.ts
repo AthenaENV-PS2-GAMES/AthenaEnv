@@ -108,6 +108,13 @@ declare namespace Loop {
     function setTimeScale(scale: number): void;
     /** Returns the time scale; `1` by default. */
     function getTimeScale(): number;
+    /**
+     * Changes the vertical blanks per frame (`1..60`) while the loop is running,
+     * without re-registering handlers or skipping the current frame.
+     */
+    function setVsyncInterval(interval: number): void;
+    /** Returns the current vertical blanks per frame; `1` by default. */
+    function getVsyncInterval(): number;
     /** Returns the scaled delta of the current frame, in seconds. */
     function getDeltaTime(): number;
     /** Returns the scaled time since the loop started, in seconds. */
