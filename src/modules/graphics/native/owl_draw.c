@@ -910,6 +910,8 @@ void draw_tex_rect_list(GSSURFACE *source, const prim_tex_rect *list, int count,
 	}
 }
 
+extern uint64_t gs_reg_cache[];
+
 void draw_image(GSSURFACE* source, float x, float y, float width, float height, float startx, float starty, float endx, float endy, Color color)
 {
 	if (source == cur_screen_buffer[0] || source == cur_screen_buffer[1] || source == cur_screen_buffer[2]) {
@@ -936,9 +938,15 @@ void draw_image(GSSURFACE* source, float x, float y, float width, float height, 
 	if (texture_id == GRAPHICS_BIND_ERROR)
 		return;
 
-	owl_packet *packet = owl_query_packet(CHANNEL_VIF1, texture_upload_pending(texture_id) ? 13 : 9);
+	/* Video frames (Macroblock) are bilinear-filtered: with the default
+	 * REPEAT wrap, u=0 samples texel -0.5 and bleeds the opposite edge into
+	 * the first column (and v=0 into the last row). Clamp for this draw
+	 * only, then restore the global wrap mode. */
+	const int clamp_extra = source->Macroblock ? 3 : 0;
 
-	owl_add_cnt_tag(packet, texture_upload_pending(texture_id) ? 12 : 8, 0);
+	owl_packet *packet = owl_query_packet(CHANNEL_VIF1, (texture_upload_pending(texture_id) ? 13 : 9) + clamp_extra);
+
+	owl_add_cnt_tag(packet, (texture_upload_pending(texture_id) ? 12 : 8) + clamp_extra, 0);
 
 	if (texture_upload_pending(texture_id)) {
 		texture_manager_add_mark(packet, texture_id);
@@ -948,9 +956,9 @@ void draw_image(GSSURFACE* source, float x, float y, float width, float height, 
 	owl_add_uint(packet, VIF_CODE(0, 0, VIF_NOP, 0));
 	owl_add_uint(packet, VIF_CODE(0, 0,
 		texture_upload_pending(texture_id) ? VIF_FLUSHA : VIF_NOP, 0));
-	owl_add_uint(packet, VIF_CODE(7, 0, VIF_DIRECT, 0));
+	owl_add_uint(packet, VIF_CODE(7 + clamp_extra, 0, VIF_DIRECT, 0));
 	
-	owl_add_tag(packet, GIF_AD, GIFTAG(2, 1, 0, 0, 0, 1));
+	owl_add_tag(packet, GIF_AD, GIFTAG(2 + (clamp_extra ? 1 : 0), 1, 0, 0, 0, 1));
 
 	int tw, th;
 	athena_set_tw_th(source, &tw, &th);
@@ -971,6 +979,9 @@ void draw_image(GSSURFACE* source, float x, float y, float width, float height, 
 	
 	owl_add_tag(packet, GS_TEX1_1+gsGlobal->PrimContext, GS_SETREG_TEX1(1, 0, source->Filter, source->Filter, 0, 0, 0));
 
+	if (clamp_extra)
+		owl_add_tag(packet, GS_CLAMP_1+gsGlobal->PrimContext, GS_SETREG_CLAMP(GS_CMODE_CLAMP, GS_CMODE_CLAMP, 0, 0, 0, 0));
+
 	owl_add_tag(packet, 
 					   ((uint64_t)(GS_PRIM) << 0 | (uint64_t)(GS_RGBAQ) << 4 | (uint64_t)(GS_UV) << 8 | (uint64_t)(GS_XYZ2) << 12 | (uint64_t)(GS_UV) << 16 | (uint64_t)(GS_XYZ2) << 20), 
 					   	VU_GS_GIFTAG(1, 
@@ -983,6 +994,11 @@ void draw_image(GSSURFACE* source, float x, float y, float width, float height, 
      
 	owl_add_tag(packet, (uint64_t)(owl_coord_transform(x, gsGlobal->OffsetX)) | ((uint64_t)(owl_coord_transform(y, gsGlobal->OffsetY)) << 16), GS_SETREG_UV( owl_uv_transform(startx, source->Width), owl_uv_transform(starty, source->Height)));
 	owl_add_tag(packet, (uint64_t)(owl_coord_transform(x+width, gsGlobal->OffsetX)) | ((uint64_t)(owl_coord_transform(y+height, gsGlobal->OffsetY)) << 16), GS_SETREG_UV( owl_uv_transform(endx, source->Width), owl_uv_transform(endy, source->Height)));
+
+	if (clamp_extra) {
+		owl_add_tag(packet, GIF_AD, GIFTAG(1, 1, 0, 0, 0, 1));
+		owl_add_tag(packet, GS_CLAMP_1+gsGlobal->PrimContext, gs_reg_cache[GS_CACHE_CLAMP]);
+	}
 }
 
 void draw_image_rotate(GSSURFACE* source, float x, float y, float width, float height, float startx, float starty, float endx, float endy, float angle, Color color){
